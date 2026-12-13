@@ -21,11 +21,10 @@ build -f guix.scm=. The package definition in =(cl-ag packages agent)=
 resolves its sources relative to the checkout. The companion module
 =(cl-ag packages lisp)= supplies the worker's table and collection libraries.
 
-* Install the private channel
+* Install the channel
 
-Load a GitHub-authorized key into the SSH agent. The =channel.scm= file
-adds the signed channel to Guix's default channels. To keep an existing
-channel set, add its =cl-ag= entry to that list.
+The =channel.scm= file adds the signed channel over HTTPS to Guix's default
+channels. To keep an existing channel set, add its =cl-ag= entry to that list.
 
 #+begin_src sh
 guix pull -C channel.scm
