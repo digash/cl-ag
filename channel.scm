@@ -1,6 +1,6 @@
 (cons (channel
        (name 'cl-ag)
-       (url "ssh://git@github.com/digash/cl-ag.git")
+       (url "https://github.com/digash/cl-ag.git")
        (branch "main")
        (introduction
         (make-channel-introduction
