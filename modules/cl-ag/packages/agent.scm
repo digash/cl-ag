@@ -7,15 +7,15 @@
   #:use-module (gnu packages lisp)
   #:use-module (gnu packages lisp-xyz)
   #:use-module (gnu packages tls)
-  #:use-module (srfi srfi-1))
+  #:export (make-cl-ag))
 
 (define %root
   (canonicalize-path
    (string-append (dirname (search-path %load-path "cl-ag/packages/agent.scm"))
                   "/../../..")))
 
-(define-public (make-cl-ag . extensions)
-  "Build cl-ag with optional site-specific Lisp EXTENSIONS loaded before dumping."
+(define* (make-cl-ag #:optional extension)
+  "Load optional site Lisp EXTENSION before saving the cl-ag executable."
   (package
     (name "cl-ag")
     (version "0.1.0")
@@ -41,13 +41,13 @@
                       "--no-userinit"
                       "--non-interactive"
                       "--eval" "(require :asdf)"
-                      "--eval" "(asdf:load-asd (merge-pathnames \"cl-ag.asd\" (uiop:getcwd)))"
+                      "--eval" "(asdf:load-asd (truename \"cl-ag.asd\"))"
                       "--eval" "(asdf:load-system :cl-ag)"
-                      #$@(append-map (lambda (extension)
-                                       (list "--load" extension))
-                                     extensions)
+                      #$@(if extension (list "--load" extension) '())
                       "--eval" "(cl-ag-contain:warm-up)"
-                      "--eval" "(sb-ext:save-lisp-and-die \"cl-ag\" :executable t :toplevel #'cl-ag:main :save-runtime-options t)")))
+                      "--eval" "(sb-ext:save-lisp-and-die \"cl-ag\"
+                                 :executable t :toplevel #'cl-ag:main
+                                 :save-runtime-options t)")))
           (replace 'check
             (lambda* (#:key tests? #:allow-other-keys)
               (when tests?
