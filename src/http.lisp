@@ -1,0 +1,206 @@
+;;;; -*- mode: lisp -*-
+
+(in-package #:cl-ag)
+
+(define-condition cl-ag-error (simple-error) ()
+  (:documentation "Base condition for cl-ag runtime, protocol, and policy errors."))
+
+(define-condition agent-aborted (cl-ag-error) ()
+  (:documentation "Signaled when an active turn or invocation is cancelled or aborted."))
+
+(define-condition budget-exceeded (cl-ag-error) ()
+  (:documentation "Signaled when an invocation exceeds its recursion limit."))
+
+(define-condition policy-denied (cl-ag-error) ()
+  (:documentation "Signaled when deterministic policy or approval blocks an operation."))
+
+(defvar *http-request-fn* nil
+  "Optional test hook (LAMBDA (URL &KEY METHOD HEADERS BODY STREAM READ-TIMEOUT))
+returning (VALUES BODY-OR-STREAM STATUS RESPONSE-HEADERS).")
+
+(defvar *gateway-name* nil
+  "When set by a site extension, restrict model selection to this provider.")
+
+(defvar *gateway-base-url* nil
+  "Responses API base URL set by the site extension.")
+
+(defvar *gateway-key-variable* "CL_AG_GATEWAY_KEY"
+  "Credential variable used by the configured gateway and its MCP servers.")
+
+(defvar *default-model* "gpt-6.2-sol"
+  "Model selected in the absence of a catalog or command-line override.")
+
+(defvar *default-reasoning-effort*
+  "medium"
+  "Default reasoning effort level advertised and sent for reasoning models.")
+
+(defparameter *max-inline-bytes* (* 50 1024)
+  "Maximum UTF-8 bytes kept inline for tool and command output before spilling.")
+
+(defparameter *max-inline-lines* 2000
+  "Maximum lines kept inline for tool and command output before spilling.")
+
+(defun json-object (&rest pairs)
+  "Build an equal hash table from alternating string KEY VALUE PAIRS for jzon."
+  (let ((table (make-hash-table :test #'equal)))
+    (loop for (key value) on pairs by #'cddr
+          do (setf (gethash key table) value))
+    table))
+
+(defun json-get (object &rest keys)
+  "Navigate nested hash-table OBJECT through string KEYS, returning NIL if missing."
+  (let ((current object))
+    (dolist (key keys current)
+      (if (hash-table-p current)
+          (setf current (gethash key current))
+          (return nil)))))
+
+(defun ca-bundle-path ()
+  "Return the configured CA bundle pathname string, or NIL."
+  (let ((candidate (or (posix:getenv "SSL_CERT_FILE")
+                       (posix:getenv "CURL_CA_BUNDLE")
+                       (posix:getenv "AWS_CA_BUNDLE"))))
+    (when (and candidate (plusp (length candidate)) (probe-file candidate))
+      candidate)))
+
+(defun api-key-entry (variable)
+  "Return the pass entry and its encrypted path when available for VARIABLE."
+  (let* ((entry (cond ((equal variable "OPENAI_API_KEY") "openai.com/api-key")
+                      ((equal variable "ANTHROPIC_API_KEY") "anthropic.com/api-key")))
+         (store (or (uiop:getenvp "PASSWORD_STORE_DIR")
+                    (uiop:subpathname (user-homedir-pathname) ".password-store/")))
+         (path (and entry (uiop:subpathname (uiop:ensure-directory-pathname store)
+                                            (concatenate 'string entry ".gpg")))))
+    (when (and path (probe-file path))
+      (values entry path))))
+
+(defvar *api-key-cache* (make-hash-table :test #'equal)
+  "Process-local pass secrets keyed by store directory and entry.")
+
+(defvar *api-key-cache-lock* (bt:make-lock "cl-ag-api-key-cache")
+  "Lock serializing pass secret lookup and caching.")
+
+(defun required-api-key (variable)
+  "Return VARIABLE's value or the first line of its pass entry, cached by path."
+  (or (uiop:getenvp variable)
+      (handler-case
+          (multiple-value-bind (entry path) (api-key-entry variable)
+            (when entry
+              (bt:with-lock-held (*api-key-cache-lock*)
+                (or (gethash path *api-key-cache*)
+                    (let ((secret (uiop:run-program (list "pass" "show" entry)
+                                                    :output :line :error-output nil)))
+                      (when (plusp (length secret))
+                        (setf (gethash path *api-key-cache*) secret)))))))
+        (error ()
+          (error 'cl-ag-error :format-control "~a could not be read from pass."
+                              :format-arguments (list variable))))
+      (error 'cl-ag-error :format-control "~a is not set." :format-arguments (list variable))))
+
+(defun http-post-json (url payload &key headers bearer-token want-stream (read-timeout 120))
+  "POST JSON-encoded PAYLOAD to URL and return (VALUES BODY-OR-STREAM STATUS HEADERS)."
+  (let* ((body (if (stringp payload) payload (json:stringify payload)))
+         (full-headers (append (list (cons "Content-Type" "application/json")
+                                     (cons "Accept" (if want-stream
+                                                        "text/event-stream, application/json"
+                                                        "application/json")))
+                               (when bearer-token
+                                 (list (cons "Authorization"
+                                             (format nil "Bearer ~a" bearer-token))))
+                               headers)))
+    (if *http-request-fn*
+        (funcall *http-request-fn* url
+                 :method :post
+                 :headers full-headers
+                 :body body
+                 :stream want-stream
+                 :read-timeout read-timeout)
+        (uiop:symbol-call
+         '#:dexador '#:request url
+         :method :post
+         :headers full-headers
+         :content body
+         :want-stream want-stream
+         :keep-alive nil
+         :use-connection-pool nil
+         :connect-timeout 15
+         :read-timeout read-timeout
+         :ca-path (ca-bundle-path)))))
+
+(defun read-sse-events (stream on-event &key cancel-check)
+  "Read Server-Sent Events from character STREAM, invoking ON-EVENT with (EVENT-TYPE DATA).
+Stops cleanly at EOF, on data \"[DONE]\", or when CANCEL-CHECK returns true."
+  (let ((event-type nil)
+        (data-lines nil))
+    (flet ((flush ()
+             "Dispatch accumulated SSE event lines to ON-EVENT and reset buffers."
+             (when data-lines
+               (let ((data (format nil "~{~a~^~%~}" (nreverse data-lines)))
+                     (kind (or event-type "message")))
+                 (setf event-type nil
+                       data-lines nil)
+                 (unless (string= data "[DONE]")
+                   (funcall on-event kind data))))))
+      (loop for raw-line = (read-line stream nil :eof)
+            until (eq raw-line :eof)
+            do (when (and cancel-check (funcall cancel-check))
+                 (error 'agent-aborted :format-control "Stream cancelled."))
+               (let ((line (string-right-trim '(#\Return) raw-line)))
+                 (cond
+                   ((zerop (length line))
+                    (flush))
+                   ((char= (char line 0) #\:) nil)
+                   ((uiop:string-prefix-p "event:" line)
+                    (setf event-type (string-left-trim '(#\Space) (subseq line 6))))
+                   ((uiop:string-prefix-p "data:" line)
+                    (push (string-left-trim '(#\Space) (subseq line 5)) data-lines)))))
+      (flush))))
+
+(defun write-private-spill (prefix text)
+  "Write TEXT to an exclusively created mode-0600 file in /tmp and return its path."
+  (let ((fs::*bypass-guards* t))
+    (multiple-value-bind (fd path)
+        (posix:mkstemp (format nil "/tmp/~a-~d-XXXXXX" prefix (posix:getpid)))
+      (let ((stream nil))
+        (unwind-protect
+             (progn
+               (setf stream (sb-sys:make-fd-stream fd :output t :external-format :utf-8))
+               (write-string text stream)
+               (finish-output stream)
+               path)
+          (if stream (close stream) (posix:close fd)))))))
+
+(defun truncate-utf8-with-spill (prefix text &key (max-bytes *max-inline-bytes*)
+                                                  (max-lines *max-inline-lines*))
+  "Truncate TEXT to MAX-BYTES of UTF-8 and MAX-LINES, spilling full TEXT to /tmp.
+Returns (VALUES INLINE-TEXT TRUNCATED-P FULL-PATH)."
+  (let ((bytes 0)
+        (lines 0)
+        (end 0))
+    (loop for char across text
+          for code = (char-code char)
+          for width = (cond ((< code #x80) 1)
+                            ((< code #x800) 2)
+                            ((< code #x10000) 3)
+                            (t 4))
+          while (and (<= (+ bytes width) max-bytes)
+                     (< lines max-lines))
+          do (incf bytes width)
+             (incf end)
+             (when (char= char #\Newline)
+               (incf lines)))
+    (if (= end (length text))
+        (values text nil nil)
+        (values (subseq text 0 end) t (write-private-spill prefix text)))))
+
+(defun sha256-hex (text)
+  "Return the lowercase hexadecimal SHA-256 digest of UTF-8 string TEXT."
+  (let ((octets (sb-ext:string-to-octets text :external-format :utf-8)))
+    (crypto:byte-array-to-hex-string (crypto:digest-sequence :sha256 octets))))
+
+(defun iso-timestamp ()
+  "Return current UTC time formatted as an ISO-8601 timestamp."
+  (multiple-value-bind (sec min hour day month year)
+      (decode-universal-time (get-universal-time) 0)
+    (format nil "~4,'0d-~2,'0d-~2,'0dT~2,'0d:~2,'0d:~2,'0dZ"
+            year month day hour min sec)))

@@ -1,0 +1,1258 @@
+;;;; -*- mode: lisp -*-
+
+(in-package #:cl-ag)
+
+(defclass acp-server ()
+  ((input :initarg :input :reader acp-input)
+   (output :initarg :output :reader acp-output)
+   (write-lock :initform (bt:make-lock "cl-ag-acp-write") :reader acp-write-lock)
+   (state-lock :initform (bt:make-lock "cl-ag-acp-state") :reader acp-state-lock)
+   (sessions :initform (make-hash-table :test #'equal) :reader acp-sessions)
+   (deleted-sessions :initform (make-hash-table :test #'equal) :reader acp-deleted-sessions)
+   (active-turns :initform (make-hash-table :test #'equal) :reader acp-active-turns)
+   (steering-queues :initform (make-hash-table :test #'equal) :reader acp-steering-queues)
+   (cancel-flags :initform (make-hash-table :test #'equal) :reader acp-cancel-flags)
+   (pending-perms :initform (make-hash-table :test #'equal) :reader acp-pending-perms)
+   (next-server-id :initform 10000 :accessor acp-next-server-id)
+   (llm-factory :initarg :llm-factory :initform nil :reader acp-llm-factory)
+   (approver :initarg :approver :initform nil :reader acp-approver)
+   (synchronous-p :initarg :synchronous-p :initform nil :reader acp-synchronous-p))
+  (:documentation "Native SBCL Agent Client Protocol (ACP) JSON-RPC 2.0 server over stdio."))
+
+(defun acp-write-frame (server object)
+  "Write one JSON-RPC 2.0 NDJSON line OBJECT to SERVER's output stream."
+  (bt:with-lock-held ((acp-write-lock server))
+    (let ((out (acp-output server)))
+      (json:stringify object :stream out)
+      (terpri out)
+      (finish-output out))))
+
+(defun acp-send-result (server id result)
+  "Send a JSON-RPC 2.0 success response for request ID."
+  (acp-write-frame server (json-object "jsonrpc" "2.0" "id" id "result" result)))
+
+(defun acp-send-error (server id code message)
+  "Send a JSON-RPC 2.0 error response for request ID."
+  (acp-write-frame server
+                   (json-object "jsonrpc" "2.0"
+                                "id" id
+                                "error" (json-object "code" code "message" message))))
+
+(defun acp-send-update (server session-id update)
+  "Emit a session/update notification for SESSION-ID."
+  (acp-write-frame server
+                   (json-object "jsonrpc" "2.0"
+                                "method" "session/update"
+                                "params" (json-object "sessionId" session-id
+                                                      "update" update))))
+
+(defvar *default-session-mode* "normal"
+  "Mode that new ACP sessions start in; set from --permission-mode at process start.")
+
+(defparameter *acp-mode-specs*
+  '(("normal" "Normal"
+     "Structured file tools, supervised git/run with optional auto-approver, and isolated Lisp.")
+    ("plan" "Plan"
+     "Read-only exploration mode; writes, edits, and mutating commands are blocked.")
+    ("auto" "Auto"
+     "Like normal, but the auto-approver decides every escalation and no human is asked.")
+    ("bypassPermissions" "Bypass permissions"
+     "Runs every command without a prompt, except hard denies. Only when the process was started with bypassPermissions."))
+  "Canonical ACP execution mode definitions as (ID NAME DESCRIPTION) triples.")
+
+(defun acp-mode-specs-available ()
+  "Return the *ACP-MODE-SPECS* entries this process can run; bypassPermissions only when it was started with it."
+  (remove-if (lambda (spec)
+               (and (string= (first spec) "bypassPermissions")
+                    (not *bypass-permissions-allowed*)))
+             *acp-mode-specs*))
+
+(defun require-session-mode (mode)
+  "Return MODE when this process can run it, otherwise signal CL-AG-ERROR naming it."
+  (if (find mode (acp-mode-specs-available) :key #'first :test #'equal)
+      mode
+      (error 'cl-ag-error :format-control "Unsupported permission mode: ~a"
+                          :format-arguments (list mode))))
+
+(defun acp-available-modes ()
+  "Return the ACP availableModes vector for the modes this process can run."
+  (coerce
+   (loop for (id name desc) in (acp-mode-specs-available)
+         collect (json-object "id" id "name" name "description" desc))
+   'vector))
+
+(defun acp-available-models ()
+  "Return the ACP availableModels vector loaded from models.json."
+  (coerce
+   (loop for (id . name) in (load-available-models)
+         collect (json-object "modelId" id "name" name))
+   'vector))
+
+(defun acp-thought-level-options (model-id)
+  "Return the ACP select options vector for reasoning effort on MODEL-ID."
+  (let ((levels (if (model-reasoning-p model-id)
+                    *reasoning-effort-levels*
+                    (list (first *reasoning-effort-levels*)))))
+    (coerce
+     (loop for (value name desc) in levels
+           collect (json-object "value" value "name" name "description" desc))
+     'vector)))
+
+(defun acp-config-options (session)
+  "Build the ACP configOptions vector for SESSION covering model, thought_level, and mode."
+  (let* ((model-id (session-model session))
+         (reasoning-p (model-reasoning-p model-id))
+         (current-effort (if reasoning-p (session-reasoning-effort session) "off"))
+         (model-options
+           (coerce
+            (loop for (id . name) in (load-available-models)
+                  collect (json-object "value" id "name" name))
+            'vector))
+         (mode-options
+           (coerce
+            (loop for (id name desc) in (acp-mode-specs-available)
+                  collect (json-object "value" id "name" name "description" desc))
+            'vector)))
+    (vector
+     (json-object "type" "select"
+                  "id" "model"
+                  "category" "model"
+                  "name" "Model"
+                  "description" "Select the model for this session."
+                  "currentValue" model-id
+                  "options" model-options)
+     (json-object "type" "select"
+                  "id" "thought_level"
+                  "category" "thought_level"
+                  "name" "Effort"
+                  "description" "Set the model reasoning effort for this session."
+                  "currentValue" current-effort
+                  "options" (acp-thought-level-options model-id))
+     (json-object "type" "select"
+                  "id" "mode"
+                  "category" "mode"
+                  "name" "Mode"
+                  "description" "Select the permission mode for this session."
+                  "currentValue" (session-mode session)
+                  "options" mode-options))))
+
+(defun acp-send-config-options-update (server session)
+  "Emit a config_option_update notification with SESSION's current configOptions."
+  (acp-send-update server (session-id session)
+                   (json-object "sessionUpdate" "config_option_update"
+                                "configOptions" (acp-config-options session))))
+
+(defun acp-available-commands (cwd)
+  "Return the ACP availableCommands vector covering built-in slash commands and skills."
+  (let ((builtins
+          (list
+           (json-object "name" "plan"
+                        "description" "Toggle normal and read-only plan mode.")
+           (json-object "name" "model"
+                        "description" "Switch the active model."
+                        "input" (json-object "hint" "<model-id>"))
+           (json-object "name" "effort"
+                        "description" "Set model reasoning effort."
+                        "input" (json-object "hint" "off|minimal|low|medium|high|xhigh"))
+           (json-object "name" "compact"
+                        "description" "Compact older conversation history into a summary."
+                        "input" (json-object "hint" "optional instructions"))
+           (json-object "name" "autocompact"
+                        "description" "Show or toggle automatic context compaction."
+                        "input" (json-object "hint" "on|off|toggle"))
+           (json-object "name" "status"
+                        "description" "Show session model, effort, mode, messages, and token usage.")
+           (json-object "name" "usage"
+                        "description" "Show detailed token and context usage for this session or all sessions."
+                        "input" (json-object "hint" "optional: all"))
+           (json-object "name" "reset"
+                        "description" "Clear conversation history and reset the SBCL worker.")
+           (json-object "name" "help"
+                        "description" "List available slash commands.")))
+        (skill-commands
+          (loop for skill in (load-available-skills cwd)
+                collect (json-object "name" (format nil "skill:~a" (getf skill :name))
+                                     "description" (getf skill :description)
+                                     "input" (json-object "hint" "optional request")))))
+    (coerce (append builtins skill-commands) 'vector)))
+
+(defun acp-send-available-commands-update (server session)
+  "Emit an available_commands_update notification for SESSION."
+  (acp-send-update server (session-id session)
+                   (json-object "sessionUpdate" "available_commands_update"
+                                "availableCommands" (acp-available-commands (session-cwd session)))))
+
+(defun acp-send-usage-update (server session)
+  "Emit a usage_update notification with SESSION's context usage, window size, and USD cost."
+  (let ((update (json-object "sessionUpdate" "usage_update"
+                             "used" (session-context-used-tokens session)
+                             "size" (model-context-window (session-model session)))))
+    (when (plusp (session-cost-usd session))
+      (setf (gethash "cost" update)
+            (json-object "amount" (coerce (session-cost-usd session) 'double-float)
+                         "currency" "USD")))
+    (acp-send-update server (session-id session) update)))
+
+(defun acp-send-auth-status-update (server &optional (model *default-model*))
+  "Emit an ACP auth/status_update notification reporting the credential status for MODEL."
+  (let* ((provider (or (ignore-errors (model-provider model))
+                       (return-from acp-send-auth-status-update)))
+         (variable (provider-key-variable provider))
+         (authenticated-p (or (uiop:getenvp variable) (api-key-entry variable)))
+         (host (or (ignore-errors (uri:uri-host (uri:uri (provider-base-url provider))))
+                   *gateway-base-url*)))
+    (acp-write-frame
+     server
+     (json-object
+      "jsonrpc" "2.0"
+      "method" "auth/status_update"
+      "params" (json-object
+                "state" (if authenticated-p "authenticated" "unauthenticated")
+                "accounts" (vector
+                            (json-object
+                             "label" (if authenticated-p
+                                         provider
+                                         (format nil "~a (~a unset)" provider variable))
+                             "description" host
+                             "active" (if authenticated-p t nil))))))))
+
+(defun acp-apply-system-prompt-param (session params)
+  "Apply an optional ACP systemPrompt object from session request PARAMS onto SESSION."
+  (let ((sys (and (hash-table-p params) (gethash "systemPrompt" params))))
+    (cond
+      ((stringp sys)
+       (setf (session-system-prompt session) sys
+             (session-system-prompt-mode session) "append"))
+      ((hash-table-p sys)
+       (let ((mode (or (gethash "mode" sys) "append"))
+             (content (gethash "content" sys))
+             (parts nil))
+         (cond
+           ((stringp content)
+            (push content parts))
+           ((vectorp content)
+            (loop for block across content
+                  when (and (hash-table-p block)
+                            (equal (gethash "type" block) "text")
+                            (stringp (gethash "text" block)))
+                    do (push (gethash "text" block) parts))))
+         (setf (session-system-prompt session)
+               (format nil "~{~a~^~%~}" (nreverse parts))
+               (session-system-prompt-mode session)
+               (if (stringp mode) (string-downcase mode) "append")))))))
+
+(defun acp-post-session-bootstrap (server session)
+  "Publish auth status, session title, slash commands, and usage after session creation or restore."
+  (acp-send-auth-status-update server (session-model session))
+  (when (plusp (length (session-title session)))
+    (acp-send-update server (session-id session)
+                     (json-object "sessionUpdate" "session_info_update"
+                                  "title" (session-title session))))
+  (acp-send-available-commands-update server session)
+  (acp-send-usage-update server session))
+
+(defun acp-make-session-llm (server session)
+  "Instantiate the LLM backend for SESSION using SERVER's factory or the configured provider."
+  (if (acp-llm-factory server)
+      (funcall (acp-llm-factory server) session)
+      (session-backend session)))
+
+(defun acp-drain-steering (server session-id &key finish-if-empty)
+  "Pop and return any pending steered user messages for SESSION-ID in FIFO order.
+When FINISH-IF-EMPTY is true and no messages are queued, clear SESSION-ID from
+ACP-ACTIVE-TURNS atomically under ACP-STATE-LOCK so later steering gets promptRequired."
+  (bt:with-lock-held ((acp-state-lock server))
+    (let ((queued (gethash session-id (acp-steering-queues server))))
+      (cond
+        (queued
+         (remhash session-id (acp-steering-queues server))
+         (nreverse queued))
+        (finish-if-empty
+         (remhash session-id (acp-active-turns server))
+         nil)
+        (t nil)))))
+
+(defun acp-session-payload (session)
+  "Build the ACP session/new, session/load, and session/resume response object for SESSION."
+  (json-object
+   "sessionId" (session-id session)
+   "configOptions" (acp-config-options session)
+   "modes" (json-object "currentModeId" (session-mode session)
+                        "availableModes" (acp-available-modes))
+   "models" (json-object "currentModelId" (session-model session)
+                         "availableModels" (acp-available-models))))
+
+(defun acp-single-line-preview (text &optional (max-len 72))
+  "Collapse whitespace in TEXT and truncate to MAX-LEN characters for tool titles."
+  (single-line-preview text max-len))
+
+(defun acp-thought-summary-title (text)
+  "Extract a clean single-line summary title from reasoning TEXT for kind=\"think\" tool calls."
+  (loop for raw-line in (uiop:split-string (or text "") :separator '(#\Newline))
+        for stripped = (re:regex-replace-all "^#+\\s*" (string-trim '(#\Space #\Tab #\Return) raw-line) "")
+        for plain = (re:regex-replace-all "(\\*\\*|__|`|\\*)" stripped "")
+        for clean = (acp-single-line-preview plain 72)
+        when (plusp (length clean))
+          return clean
+        finally (return "")))
+
+(defun acp-tool-call-title (name raw-args)
+  "Build a descriptive ACP tool call title for tool NAME and argument table RAW-ARGS."
+  (let ((args (when (hash-table-p raw-args) raw-args)))
+    (cond
+      ((null args) name)
+      ((string= name "read")
+       (let ((path (gethash "path" args))
+             (offset (gethash "offset" args))
+             (limit (gethash "limit" args)))
+         (if (and (stringp path) (plusp (length path)))
+             (cond
+               ((and (integerp offset) (integerp limit))
+                (format nil "~a (~d - ~d)" path offset (+ offset limit -1)))
+               ((integerp offset)
+                (format nil "~a (from ~d)" path offset))
+               ((integerp limit)
+                (format nil "~a (1 - ~d)" path limit))
+               (t path))
+             name)))
+      ((member name '("write" "edit" "ls") :test #'string=)
+       (let ((path (gethash "path" args)))
+         (if (and (stringp path) (plusp (length path)))
+             path
+             (if (string= name "ls") "." name))))
+      ((string= name "find")
+       (let ((pattern (gethash "pattern" args))
+             (path (gethash "path" args)))
+         (cond
+           ((and (stringp pattern) (stringp path) (plusp (length path)))
+            (format nil "~a in ~a" pattern path))
+           ((stringp pattern) pattern)
+           (t name))))
+      ((string= name "grep")
+       (let ((pattern (gethash "pattern" args))
+             (path (gethash "path" args)))
+         (cond
+           ((and (stringp pattern) (stringp path) (plusp (length path)))
+            (format nil "\"~a\" in ~a" (acp-single-line-preview pattern 48) path))
+           ((stringp pattern)
+            (format nil "\"~a\"" (acp-single-line-preview pattern 60)))
+           (t name))))
+      ((string= name "git")
+       (let ((argv (gethash "args" args)))
+         (if (and (vectorp argv) (plusp (length argv)))
+             (acp-single-line-preview (format nil "git ~{~a~^ ~}" (coerce argv 'list)) 80)
+             "git")))
+      ((string= name "run")
+       (let ((prog (gethash "program" args))
+             (argv (gethash "args" args)))
+         (if (and (stringp prog) (plusp (length prog)))
+             (let ((parts (cons prog (when (vectorp argv) (coerce argv 'list)))))
+               (acp-single-line-preview (format nil "~{~a~^ ~}" parts) 80))
+             name)))
+      ((string= name "lisp")
+       (let ((preview (acp-single-line-preview (gethash "code" args) 64)))
+         (if (plusp (length preview))
+             (format nil "lisp ~a" preview)
+             "lisp")))
+      ((string= name "invoke")
+       (let ((preview (acp-single-line-preview (gethash "task" args) 64)))
+         (if (plusp (length preview))
+             (format nil "invoke ~a" preview)
+             "invoke")))
+      ((string= name "mcp_search")
+       (let ((server (gethash "server" args))
+             (query (gethash "query" args)))
+         (cond
+           ((and (stringp server) (stringp query) (plusp (length query)))
+            (format nil "mcp_search ~a: ~a" server (acp-single-line-preview query 48)))
+           ((and (stringp query) (plusp (length query)))
+            (format nil "mcp_search ~a" (acp-single-line-preview query 56)))
+           ((and (stringp server) (plusp (length server)))
+            (format nil "mcp_search ~a" server))
+           (t "mcp_search"))))
+      ((string= name "mcp_call")
+       (let ((server (gethash "server" args))
+             (tool (gethash "tool" args)))
+         (if (and (stringp server) (stringp tool))
+             (format nil "~a/~a" server tool)
+             name)))
+      (t name))))
+
+(defun acp-tool-call-locations (name raw-args cwd)
+  "Build an ACP locations vector for file-targeting tool NAME and RAW-ARGS relative to CWD."
+  (when (and (hash-table-p raw-args)
+             (member name '("read" "write" "edit" "ls" "find" "grep") :test #'string=))
+    (let ((raw-path (gethash "path" raw-args)))
+      (when (and (stringp raw-path) (plusp (length raw-path)))
+        (let* ((*session-cwd* cwd)
+               (resolved (resolve-tool-path raw-path))
+               (loc (json-object "path" resolved))
+               (offset (gethash "offset" raw-args)))
+          (when (and (string= name "read") (integerp offset) (plusp offset))
+            (setf (gethash "line" loc) offset))
+          (vector loc))))))
+
+(defun acp-tool-result-content (res)
+  "Build the ACP tool_call_update content vector from tool execution result plist RES."
+  (let ((diff-items (and (getf res :ok) (getf res :diff-items))))
+    (if diff-items
+        (coerce
+         (loop for item in diff-items
+               for obj = (json-object "type" "diff"
+                                      "path" (getf item :path)
+                                      "newText" (or (getf item :new-text) ""))
+               do (when (stringp (getf item :old-text))
+                    (setf (gethash "oldText" obj) (getf item :old-text)))
+               collect obj)
+         'vector)
+        (vector (json-object
+                 "type" "content"
+                 "content" (json-object
+                            "type" "text"
+                            "text" (or (getf res :text) "")))))))
+
+(defun acp-replay-session-history (server session)
+  "Replay SESSION's stored conversation turns as session/update notifications for session/load."
+  (let ((sid (session-id session))
+        (cwd (session-cwd session))
+        (tools (default-tools))
+        (thought-idx 0))
+    (dolist (msg (session-messages session))
+      (case (getf msg :role)
+        (:user
+         (let ((text (or (getf msg :content) "")))
+           (acp-send-update
+            server sid
+            (json-object "sessionUpdate" "user_message_chunk"
+                         "content" (json-object "type" "text" "text" text)))))
+        (:assistant
+         (let ((reasoning (getf msg :reasoning))
+               (content (getf msg :content))
+               (calls (getf msg :tool-calls)))
+           (when (and (stringp reasoning) (plusp (length reasoning)))
+             (incf thought-idx)
+             (let ((summary (acp-thought-summary-title reasoning)))
+               (acp-send-update
+                server sid
+                (json-object "sessionUpdate" "tool_call"
+                             "toolCallId" (format nil "replay-thought-~d" thought-idx)
+                             "title" (if (plusp (length summary)) summary "Thinking")
+                             "kind" "think"
+                             "status" "completed"
+                             "content" (vector (json-object
+                                                "type" "content"
+                                                "content" (json-object
+                                                           "type" "text"
+                                                           "text" reasoning)))))))
+           (when (and (stringp content) (plusp (length content)))
+             (acp-send-update
+              server sid
+              (json-object "sessionUpdate" "agent_message_chunk"
+                           "content" (json-object "type" "text" "text" content))))
+           (dolist (call calls)
+             (let* ((cname (tool-call-name call))
+                    (spec (find-tool-spec cname tools))
+                    (raw-input (or (tool-call-arguments call)
+                                   (parse-tool-arguments-safe
+                                    (tool-call-arguments-json call))))
+                    (locations (acp-tool-call-locations cname raw-input cwd))
+                    (update (json-object "sessionUpdate" "tool_call"
+                                         "toolCallId" (tool-call-id call)
+                                         "title" (acp-tool-call-title cname raw-input)
+                                         "kind" (if spec (tool-spec-kind spec) "other")
+                                         "status" "in_progress"
+                                         "rawInput" raw-input)))
+               (when locations
+                 (setf (gethash "locations" update) locations))
+               (acp-send-update server sid update)))))
+        (:tool-result
+         (let ((ok (if (member :ok msg) (not (null (getf msg :ok))) t)))
+           (acp-send-update
+            server sid
+            (json-object "sessionUpdate" "tool_call_update"
+                         "toolCallId" (or (getf msg :tool-call-id) "")
+                         "status" (if ok "completed" "failed")
+                         "content" (vector (json-object
+                                            "type" "content"
+                                            "content" (json-object
+                                                       "type" "text"
+                                                       "text" (or (getf msg :content) ""))))))))))))
+
+(defun acp-list-sessions-payload (server params)
+  "Build the ACP session/list result combining saved disk sessions and active in-memory sessions."
+  (let* ((cwd-param (gethash "cwd" params))
+         (filter-cwd (when (and (stringp cwd-param) (plusp (length cwd-param)))
+                       (normalize-cwd-path cwd-param)))
+         (cursor-param (gethash "cursor" params))
+         (start (or (and (stringp cursor-param)
+                         (ignore-errors (parse-integer cursor-param)))
+                    0))
+         (page-size 50)
+         (by-id (make-hash-table :test #'equal)))
+    (dolist (sess (list-saved-sessions :cwd filter-cwd))
+      (when (session-messages sess)
+        (setf (gethash (session-id sess) by-id) sess)))
+    (bt:with-lock-held ((acp-state-lock server))
+      (maphash (lambda (sid sess)
+                 (when (and (session-messages sess)
+                            (or (null filter-cwd)
+                                (string= filter-cwd (normalize-cwd-path (session-cwd sess)))))
+                   (setf (gethash sid by-id) sess)))
+               (acp-sessions server)))
+    (let ((all nil))
+      (maphash (lambda (sid sess)
+                 (declare (ignore sid))
+                 (push sess all))
+               by-id)
+      (setf all (sort all #'string> :key #'session-updated-at))
+      (let* ((total (length all))
+             (offset (min (max 0 start) total))
+             (end (min (+ offset page-size) total))
+             (page (subseq all offset end))
+             (entries
+               (coerce
+                (loop for sess in page
+                      for title = (if (plusp (length (session-title sess)))
+                                      (session-title sess)
+                                      (let ((derived (derive-session-title (session-messages sess))))
+                                        (if (plusp (length derived)) derived (session-id sess))))
+                      collect (json-object "sessionId" (session-id sess)
+                                           "cwd" (normalize-cwd-path (session-cwd sess))
+                                           "title" title
+                                           "updatedAt" (session-updated-at sess)
+                                           "createdAt" (session-created-at sess)))
+                'vector))
+             (result (json-object "sessions" entries)))
+        (when (< end total)
+          (setf (gethash "nextCursor" result) (format nil "~d" end)))
+        result))))
+
+(defun ensure-session-worker (session)
+  "Return SESSION's isolated WORKER-CLIENT, creating one lazily under *WORKER-INIT-LOCK*."
+  (or (session-worker-client session)
+      (bt:with-lock-held (*worker-init-lock*)
+        (or (session-worker-client session)
+            (setf (session-worker-client session)
+                  (make-instance 'worker-client
+                                 :cwd (session-cwd session)
+                                 :read-only-p (string= (session-mode session) "plan")))))))
+
+(defun acp-resolve-session-for-restore (server sid cwd)
+  "Find validated SID in SERVER's memory or load it from disk, registering it in SERVER."
+  (when (valid-session-id-p sid)
+    (let ((session (or (bt:with-lock-held ((acp-state-lock server))
+                         (gethash sid (acp-sessions server)))
+                       (handler-case (session-load-by-id sid) (error () nil)))))
+      (when session
+        (when (and (stringp cwd) (plusp (length cwd)))
+          (setf (session-cwd session) (normalize-cwd-path cwd)))
+        (bt:with-lock-held ((acp-state-lock server))
+          (remhash (session-id session) (acp-deleted-sessions server))
+          (setf (gethash (session-id session) (acp-sessions server)) session))
+        (when (session-worker-client session)
+          (worker-set-read-only (session-worker-client session)
+                                (string= (session-mode session) "plan")))
+        session))))
+
+(defun acp-extract-prompt (blocks)
+  "Extract (VALUES TEXT IMAGES) from an ACP prompt content-block vector."
+  (let ((text-parts nil)
+        (images nil))
+    (when (vectorp blocks)
+      (loop for block across blocks
+            for kind = (and (hash-table-p block) (gethash "type" block))
+            do (cond
+                 ((equal kind "text")
+                  (push (or (gethash "text" block) "") text-parts))
+                 ((equal kind "image")
+                  (push (list :mime-type (or (gethash "mimeType" block) "image/png")
+                              :data (or (gethash "data" block) ""))
+                        images))
+                 ((equal kind "resource")
+                  (let ((res-text (json-get block "resource" "text")))
+                    (when (stringp res-text)
+                      (push res-text text-parts)))))))
+    (values (format nil "~{~a~^~%~}" (nreverse text-parts))
+            (nreverse images))))
+
+(defun acp-request-permission (server session-id tool-call-id title detail raw-input)
+  "Send a session/request_permission JSON-RPC request to agent-shell and block for the outcome.
+Returns :ALLOW-ALWAYS, :ALLOW-ONCE, or NIL."
+  (let* ((req-id (bt:with-lock-held ((acp-state-lock server))
+                   (prog1 (acp-next-server-id server)
+                     (incf (acp-next-server-id server)))))
+         (lock (bt:make-lock "cl-ag-perm-wait"))
+         (cv (bt:make-condition-variable :name "cl-ag-perm-cv"))
+         (box (list :session-id session-id :lock lock :cv cv :done nil :decision nil)))
+    (bt:with-lock-held ((acp-state-lock server))
+      (setf (gethash req-id (acp-pending-perms server)) box))
+    (acp-write-frame
+     server
+     (json-object
+      "jsonrpc" "2.0"
+      "id" req-id
+      "method" "session/request_permission"
+      "params" (json-object
+                "sessionId" session-id
+                "toolCall" (json-object
+                            "toolCallId" (or tool-call-id (format nil "perm-~d" req-id))
+                            "title" title
+                            "kind" "execute"
+                            "status" "pending"
+                            "rawInput" (or raw-input (json-object "detail" detail))
+                            "content" (vector (json-object
+                                               "type" "content"
+                                               "content" (json-object "type" "text" "text" detail))))
+                "options" (vector
+                           (json-object "optionId" "allow_once"
+                                        "name" "Allow once"
+                                        "kind" "allow_once")
+                           (json-object "optionId" "allow_always"
+                                        "name" "Allow always"
+                                        "kind" "allow_always")
+                           (json-object "optionId" "reject_once"
+                                        "name" "Reject"
+                                        "kind" "reject_once")))))
+    (unwind-protect
+         (bt:with-lock-held (lock)
+           (loop until (or (getf box :done) (cancelled-p))
+                 do (bt:condition-wait cv lock :timeout 0.2))
+           (unless (cancelled-p) (getf box :decision)))
+      (bt:with-lock-held ((acp-state-lock server))
+        (remhash req-id (acp-pending-perms server))))))
+
+(defun acp-resolve-permission-response (server id msg)
+  "Complete a waiting session/request_permission call from client response MSG."
+  (let ((box (bt:with-lock-held ((acp-state-lock server))
+               (gethash id (acp-pending-perms server)))))
+    (when box
+      (let* ((outcome (json-get msg "result" "outcome"))
+             (kind (and (hash-table-p outcome) (gethash "outcome" outcome)))
+             (opt (and (hash-table-p outcome) (gethash "optionId" outcome)))
+             (decision (when (equal kind "selected")
+                         (cond
+                           ((equal opt "allow_always") :allow-always)
+                           ((member opt '("allow_once" "allow") :test #'equal) :allow-once)
+                           (t nil)))))
+        (bt:with-lock-held ((getf box :lock))
+          (setf (getf box :decision) decision
+                (getf box :done) t)
+          (bt:condition-notify (getf box :cv)))))))
+
+(defun acp-apply-session-mode (session mode &key (persist t))
+  "Validate MODE against the modes this process can run, then update SESSION's mode, synchronize its worker, and optionally persist."
+  (require-session-mode mode)
+  (setf (session-mode session) mode)
+  (when (session-worker-client session)
+    (worker-set-read-only (session-worker-client session) (string= mode "plan")))
+  (when (and persist (session-messages session))
+    (ignore-errors (session-save session)))
+  mode)
+
+(defun acp-apply-session-model (session model &key (persist t))
+  "Update SESSION's active MODEL and optionally persist when history exists."
+  (setf (session-model session) model)
+  (when (and persist (session-messages session))
+    (ignore-errors (session-save session)))
+  model)
+
+(defun acp-handle-slash-command (server session prompt-text)
+  "Handle built-in /plan, /model, /effort, /compact, /autocompact, /status, /reset, and /help commands.
+Returns T when handled (after streaming the response), or NIL for ordinary prompts."
+  (let ((trimmed (string-trim '(#\Space #\Tab #\Newline) prompt-text)))
+    (cond
+      ((string= trimmed "/plan")
+       (let ((next (if (string= (session-mode session) "plan") "normal" "plan")))
+         (acp-apply-session-mode session next :persist nil)
+         (acp-send-config-options-update server session)
+         (acp-send-update server (session-id session)
+                          (json-object "sessionUpdate" "agent_message_chunk"
+                                       "content" (json-object
+                                                  "type" "text"
+                                                  "text" (format nil "Switched mode to ~a." next))))
+         t))
+      ((uiop:string-prefix-p "/model " trimmed)
+       (let ((model (string-trim '(#\Space #\Tab) (subseq trimmed 7))))
+         (acp-apply-session-model session model :persist nil)
+         (acp-send-auth-status-update server (session-model session))
+         (acp-send-config-options-update server session)
+         (acp-send-usage-update server session)
+         (acp-send-update server (session-id session)
+                          (json-object "sessionUpdate" "agent_message_chunk"
+                                       "content" (json-object
+                                                  "type" "text"
+                                                  "text" (format nil "Switched model to ~a." model))))
+         t))
+      ((uiop:string-prefix-p "/effort " trimmed)
+       (let ((effort (string-downcase (string-trim '(#\Space #\Tab) (subseq trimmed 8)))))
+         (if (valid-reasoning-effort-p effort)
+             (progn
+               (setf (session-reasoning-effort session) effort)
+               (acp-send-config-options-update server session)
+               (acp-send-update server (session-id session)
+                                (json-object "sessionUpdate" "agent_message_chunk"
+                                             "content" (json-object
+                                                        "type" "text"
+                                                        "text" (format nil "Switched reasoning effort to ~a." effort)))))
+             (acp-send-update server (session-id session)
+                              (json-object "sessionUpdate" "agent_message_chunk"
+                                           "content" (json-object
+                                                      "type" "text"
+                                                      "text" (format nil "Unsupported effort ~a. Choose one of: ~{~a~^, ~}."
+                                                                     effort (mapcar #'first *reasoning-effort-levels*))))))
+         t))
+      ((or (string= trimmed "/compact")
+           (uiop:string-prefix-p "/compact " trimmed))
+       (let ((instructions (if (> (length trimmed) 8)
+                               (string-trim '(#\Space #\Tab) (subseq trimmed 8))
+                               nil)))
+         (handler-case
+             (multiple-value-bind (compacted info)
+                 (compact-session session
+                                  :llm (acp-make-session-llm server session)
+                                  :instructions instructions)
+               (acp-send-usage-update server session)
+               (acp-send-update server (session-id session)
+                                (json-object "sessionUpdate" "agent_message_chunk"
+                                             "content" (json-object
+                                                        "type" "text"
+                                                        "text" (if compacted
+                                                                   (format nil "Compacted session history.~%~%~a" info)
+                                                                   info)))))
+           (error (condition)
+             (acp-send-update server (session-id session)
+                              (json-object "sessionUpdate" "agent_message_chunk"
+                                           "content" (json-object
+                                                      "type" "text"
+                                                      "text" (format nil "Compaction failed: ~a" condition))))))
+         t))
+      ((or (string= trimmed "/autocompact")
+           (uiop:string-prefix-p "/autocompact " trimmed))
+       (let* ((arg (if (> (length trimmed) 12) (subseq trimmed 12) ""))
+              (enabled (apply-autocompact-setting session arg)))
+         (when (session-messages session)
+           (ignore-errors (session-save session)))
+         (acp-send-update server (session-id session)
+                          (json-object "sessionUpdate" "agent_message_chunk"
+                                       "content" (json-object
+                                                  "type" "text"
+                                                  "text" (format nil "Automatic compaction is ~a."
+                                                                 (if enabled "on" "off")))))
+         t))
+      ((or (string= trimmed "/usage")
+           (uiop:string-prefix-p "/usage " trimmed))
+       (let ((arg (string-downcase
+                   (string-trim '(#\Space #\Tab)
+                                (if (> (length trimmed) 6) (subseq trimmed 6) "")))))
+         (acp-send-update server (session-id session)
+                          (json-object "sessionUpdate" "agent_message_chunk"
+                                       "content" (json-object
+                                                  "type" "text"
+                                                  "text" (if (string= arg "all")
+                                                             (format-aggregate-usage session)
+                                                             (format-session-usage session)))))
+         t))
+      ((string= trimmed "/status")
+       (acp-send-update server (session-id session)
+                        (json-object "sessionUpdate" "agent_message_chunk"
+                                     "content" (json-object
+                                                "type" "text"
+                                                "text" (format nil "cl-ag session=~a model=~a effort=~a mode=~a autocompact=~a cwd=~a messages=~d context=~d/~d tokens=~d/~d"
+                                                               (session-id session)
+                                                               (session-model session)
+                                                               (session-reasoning-effort session)
+                                                               (session-mode session)
+                                                               (if (session-autocompact-p session) "on" "off")
+                                                               (session-cwd session)
+                                                               (length (session-messages session))
+                                                               (session-context-used-tokens session)
+                                                               (model-context-window (session-model session))
+                                                               (session-input-tokens session)
+                                                               (session-output-tokens session)))))
+       t)
+      ((string= trimmed "/reset")
+       (setf (session-messages session) nil
+             (session-last-input-tokens session) 0)
+       (when (session-worker-client session)
+         (worker-close (session-worker-client session)))
+       (acp-send-usage-update server session)
+       (acp-send-update server (session-id session)
+                        (json-object "sessionUpdate" "agent_message_chunk"
+                                     "content" (json-object "type" "text"
+                                                            "text" "Cleared conversation history and reset SBCL worker.")))
+       t)
+      ((string= trimmed "/help")
+       (acp-send-update server (session-id session)
+                        (json-object "sessionUpdate" "agent_message_chunk"
+                                     "content" (json-object "type" "text"
+                                                            "text" "Commands: /plan, /model <id>, /effort <level>, /compact [instructions], /autocompact [on|off|toggle], /skill:<name>, /usage [all], /status, /reset, /help")))
+       t)
+      (t nil))))
+
+(defun acp-run-prompt-turn (server req-id session prompt-blocks &optional pre-cancel-flag)
+  "Execute one ACP session/prompt turn for SESSION and reply with stopReason and usage."
+  (let* ((sid (session-id session))
+         (cancel-flag (or pre-cancel-flag (list nil)))
+         (active-tool-id nil)
+         (replied-p nil)
+         (tool-output-buffers (make-hash-table :test #'equal)))
+    (unless pre-cancel-flag
+      (bt:with-lock-held ((acp-state-lock server))
+        (setf (gethash sid (acp-cancel-flags server)) cancel-flag
+              (gethash sid (acp-active-turns server)) t)))
+    (unwind-protect
+         (handler-case
+             (multiple-value-bind (prompt-text images) (acp-extract-prompt prompt-blocks)
+               (if (acp-handle-slash-command server session prompt-text)
+                   (progn
+                     (acp-send-result server req-id (json-object "stopReason" "end_turn"))
+                     (setf replied-p t))
+                   (let* ((*cancel-flag* cancel-flag)
+                          (*worker-client* (ensure-session-worker session))
+                          (*session-allowed-commands* (session-allowed-commands session))
+                          (*approver* (or (acp-approver server) *approver*))
+                          (*human-approval-fn*
+                            (lambda (title detail &key argv cwd reason)
+                              (declare (ignore reason))
+                              (acp-request-permission
+                               server sid active-tool-id title detail
+                               (json-object "argv" (coerce argv 'vector) "cwd" cwd))))
+                          (llm (acp-make-session-llm server session))
+                          (*llm-backend* llm)
+                          (expanded-prompt (expand-skill-prompt prompt-text (session-cwd session)))
+                          (thought-counter 0)
+                          (active-thought-id nil)
+                          (active-thought-buf nil)
+                          (last-thought-title "")
+                          (last-thought-emit 0)
+                          (thought-interval (round (* 0.25 internal-time-units-per-second)))
+                          (stop-reason "end_turn"))
+                     (flet ((finish-active-thought (&optional (status "completed"))
+                              "Complete any in-progress kind=\"think\" tool call with its final summary and body."
+                              (when active-thought-id
+                                (let* ((full-text (if active-thought-buf
+                                                      (copy-seq active-thought-buf)
+                                                      ""))
+                                       (summary (acp-thought-summary-title full-text)))
+                                  (acp-send-update
+                                   server sid
+                                   (json-object
+                                    "sessionUpdate" "tool_call_update"
+                                    "toolCallId" active-thought-id
+                                    "status" status
+                                    "title" (if (plusp (length summary)) summary "Thinking")
+                                    "content" (vector (json-object
+                                                       "type" "content"
+                                                       "content" (json-object
+                                                                  "type" "text"
+                                                                  "text" full-text))))))
+                                (setf active-thought-id nil
+                                      active-thought-buf nil
+                                      last-thought-title ""
+                                      last-thought-emit 0))))
+                       (when (zerop (length (session-title session)))
+                         (let ((title (sanitize-session-title prompt-text)))
+                           (when (plusp (length title))
+                             (setf (session-title session) title)
+                             (acp-send-update server sid
+                                              (json-object "sessionUpdate" "session_info_update"
+                                                           "title" title)))))
+                       (handler-case
+                           (unwind-protect
+                                (invoke expanded-prompt
+                                        :session session
+                                        :images images
+                                        :llm llm
+                                        :on-text-delta
+                                        (lambda (delta)
+                                          (finish-active-thought)
+                                          (acp-send-update
+                                           server sid
+                                           (json-object "sessionUpdate" "agent_message_chunk"
+                                                        "content" (json-object "type" "text" "text" delta))))
+                                        :on-thought-delta
+                                        (lambda (delta)
+                                          (when (and (stringp delta) (plusp (length delta)))
+                                            (if active-thought-id
+                                                (progn
+                                                  (loop for ch across delta
+                                                        do (vector-push-extend ch active-thought-buf))
+                                                  (let* ((now (get-internal-real-time))
+                                                         (summary (acp-thought-summary-title active-thought-buf))
+                                                         (title-changed (and (plusp (length summary))
+                                                                             (not (string= summary last-thought-title)))))
+                                                    (when (or title-changed
+                                                              (>= (- now last-thought-emit) thought-interval))
+                                                      (setf last-thought-emit now)
+                                                      (when title-changed
+                                                        (setf last-thought-title summary))
+                                                      (let ((update (json-object
+                                                                     "sessionUpdate" "tool_call_update"
+                                                                     "toolCallId" active-thought-id
+                                                                     "status" "in_progress"
+                                                                     "content" (vector (json-object
+                                                                                        "type" "content"
+                                                                                        "content" (json-object
+                                                                                                   "type" "text"
+                                                                                                   "text" (copy-seq active-thought-buf)))))))
+                                                        (when (plusp (length summary))
+                                                          (setf (gethash "title" update) summary))
+                                                        (acp-send-update server sid update)))))
+                                                (progn
+                                                  (incf thought-counter)
+                                                  (setf active-thought-id (format nil "thought-~a-~d" req-id thought-counter)
+                                                        active-thought-buf (make-array (max 256 (length delta))
+                                                                                       :element-type 'character
+                                                                                       :adjustable t
+                                                                                       :fill-pointer 0)
+                                                        last-thought-emit (get-internal-real-time))
+                                                  (loop for ch across delta
+                                                        do (vector-push-extend ch active-thought-buf))
+                                                  (let ((summary (acp-thought-summary-title active-thought-buf)))
+                                                    (setf last-thought-title summary)
+                                                    (acp-send-update
+                                                     server sid
+                                                     (json-object
+                                                      "sessionUpdate" "tool_call"
+                                                      "toolCallId" active-thought-id
+                                                      "title" (if (plusp (length summary)) summary "...")
+                                                      "kind" "think"
+                                                      "status" "in_progress"
+                                                      "content" (vector (json-object
+                                                                         "type" "content"
+                                                                         "content" (json-object
+                                                                                    "type" "text"
+                                                                                    "text" (copy-seq active-thought-buf)))))))))))
+                                        :on-tool-start
+                                        (lambda (cid name kind raw-args)
+                                          (finish-active-thought)
+                                          (setf active-tool-id cid)
+                                          (setf (gethash cid tool-output-buffers) (make-string-output-stream))
+                                          (let ((locations (acp-tool-call-locations name raw-args (session-cwd session)))
+                                                (update (json-object "sessionUpdate" "tool_call"
+                                                                     "toolCallId" cid
+                                                                     "title" (acp-tool-call-title name raw-args)
+                                                                     "kind" kind
+                                                                     "status" "in_progress"
+                                                                     "rawInput" raw-args)))
+                                            (when locations
+                                              (setf (gethash "locations" update) locations))
+                                            (acp-send-update server sid update)))
+                                        :on-tool-output
+                                        (lambda (cid name chunk)
+                                          (declare (ignore name))
+                                          (let ((buf (gethash cid tool-output-buffers)))
+                                            (when (and buf (stringp chunk) (plusp (length chunk)))
+                                              (write-string chunk buf)
+                                              (let* ((accum (get-output-stream-string buf))
+                                                     (capped (if (> (length accum) *max-inline-bytes*)
+                                                                 (subseq accum (- (length accum) *max-inline-bytes*))
+                                                                 accum)))
+                                                (write-string capped buf)
+                                                (acp-send-update
+                                                 server sid
+                                                 (json-object
+                                                  "sessionUpdate" "tool_call_update"
+                                                  "toolCallId" cid
+                                                  "status" "in_progress"
+                                                  "content" (vector (json-object
+                                                                     "type" "content"
+                                                                     "content" (json-object
+                                                                                "type" "text"
+                                                                                "text" capped)))))))))
+                                        :on-tool-end
+                                        (lambda (cid name res)
+                                          (declare (ignore name))
+                                          (setf active-tool-id nil)
+                                          (remhash cid tool-output-buffers)
+                                          (acp-send-update
+                                           server sid
+                                           (json-object
+                                            "sessionUpdate" "tool_call_update"
+                                            "toolCallId" cid
+                                            "status" (if (getf res :ok) "completed" "failed")
+                                            "content" (acp-tool-result-content res))))
+                                        :on-usage-update
+                                        (lambda (sess)
+                                          (acp-send-usage-update server sess))
+                                        :drain-steering-fn
+                                        (lambda (&optional finish-if-empty)
+                                          (acp-drain-steering server sid :finish-if-empty finish-if-empty)))
+                             (finish-active-thought))
+                         (agent-aborted ()
+                           (setf stop-reason "cancelled"))
+                         (error (condition)
+                           (acp-send-update server sid
+                                            (json-object "sessionUpdate" "agent_message_chunk"
+                                                         "content" (json-object
+                                                                    "type" "text"
+                                                                    "text" (format nil "~%Error: ~a" condition))))
+                           (setf stop-reason "end_turn"))))
+                     (unless (bt:with-lock-held ((acp-state-lock server))
+                               (gethash sid (acp-deleted-sessions server)))
+                       (ignore-errors (session-save session)))
+                     (acp-send-result
+                      server req-id
+                      (json-object
+                       "stopReason" stop-reason
+                       "usage" (json-object
+                                "inputTokens" (session-input-tokens session)
+                                "outputTokens" (session-output-tokens session)
+                                "thoughtTokens" (session-thought-tokens session)
+                                "cachedReadTokens" (session-cached-tokens session)
+                                "totalTokens" (+ (session-input-tokens session)
+                                                 (session-output-tokens session)))))
+                     (setf replied-p t))))
+           (error (condition)
+             (unless replied-p
+               (ignore-errors
+                 (acp-send-error server req-id -32603 (princ-to-string condition)))
+               (setf replied-p t))))
+      (bt:with-lock-held ((acp-state-lock server))
+        (when (eq (gethash sid (acp-cancel-flags server)) cancel-flag)
+          (remhash sid (acp-cancel-flags server))
+          (remhash sid (acp-active-turns server))
+          (remhash sid (acp-steering-queues server)))))))
+
+(defun acp-cancel-session (server session-id)
+  "Signal cancellation for SESSION-ID and wake only SESSION-ID's pending permission waits."
+  (bt:with-lock-held ((acp-state-lock server))
+    (let ((flag (gethash session-id (acp-cancel-flags server))))
+      (when (consp flag)
+        (setf (car flag) t)))
+    (maphash (lambda (id box)
+               (declare (ignore id))
+               (when (equal (getf box :session-id) session-id)
+                 (bt:with-lock-held ((getf box :lock))
+                   (setf (getf box :done) t (getf box :decision) nil)
+                   (bt:condition-notify (getf box :cv)))))
+             (acp-pending-perms server))))
+
+(defun acp-handle-message (server msg)
+  "Dispatch one decoded ACP JSON-RPC 2.0 message hash table MSG."
+  (let ((method (gethash "method" msg))
+        (id (gethash "id" msg))
+        (params (or (gethash "params" msg) (json-object))))
+    (cond
+      ((and (null method) id)
+       (acp-resolve-permission-response server id msg))
+      ((equal method "initialize")
+       (acp-send-result
+        server id
+        (json-object
+         "protocolVersion" 1
+         "agentInfo" (json-object "name" "cl-ag" "title" "CL-Ag" "version" "0.1.0")
+         "agentCapabilities" (json-object
+                              "loadSession" t
+                              "promptCapabilities" (json-object "image" t "embeddedContext" t)
+                              "sessionCapabilities" (json-object "list" (json-object)
+                                                                 "resume" (json-object)
+                                                                 "fork" (json-object)
+                                                                 "delete" (json-object)
+                                                                 "systemPrompt" (json-object)))
+         "modes" (json-object "currentModeId" *default-session-mode*
+                              "availableModes" (acp-available-modes))
+         "_meta" (json-object "steering" (json-object "supported" t)))))
+      ((equal method "authenticate")
+       (acp-send-result server id (json-object))
+       (acp-send-auth-status-update server))
+      ((equal method "session/new")
+       (let ((raw-cwd (gethash "cwd" params)))
+         (if (and raw-cwd (not (stringp raw-cwd)))
+             (acp-send-error server id -32602 "cwd must be a string.")
+             (let* ((cwd (or raw-cwd (fs:cwd)))
+                    (session (make-session :cwd cwd :mode *default-session-mode*)))
+               (acp-apply-system-prompt-param session params)
+               (bt:with-lock-held ((acp-state-lock server))
+                 (remhash (session-id session) (acp-deleted-sessions server))
+                 (setf (gethash (session-id session) (acp-sessions server)) session))
+               (acp-send-result server id (acp-session-payload session))
+               (acp-post-session-bootstrap server session)))))
+      ((member method '("session/load" "session/resume") :test #'equal)
+       (let* ((sid (gethash "sessionId" params))
+              (session (acp-resolve-session-for-restore server sid (gethash "cwd" params))))
+         (if session
+             (progn
+               (acp-apply-system-prompt-param session params)
+               (when (equal method "session/load")
+                 (acp-replay-session-history server session))
+               (acp-send-result server id (acp-session-payload session))
+               (acp-post-session-bootstrap server session))
+             (acp-send-error server id -32602 (format nil "Unknown sessionId: ~a" sid)))))
+      ((equal method "session/fork")
+       (let* ((sid (gethash "sessionId" params))
+              (source (acp-resolve-session-for-restore server sid nil)))
+         (if source
+             (let ((forked (session-fork source :cwd (gethash "cwd" params) :save nil)))
+               (acp-apply-system-prompt-param forked params)
+               (ignore-errors (session-save forked))
+               (bt:with-lock-held ((acp-state-lock server))
+                 (remhash (session-id forked) (acp-deleted-sessions server))
+                 (setf (gethash (session-id forked) (acp-sessions server)) forked))
+               (acp-send-result server id (acp-session-payload forked))
+               (acp-post-session-bootstrap server forked))
+             (acp-send-error server id -32602 (format nil "Unknown sessionId: ~a" sid)))))
+      ((equal method "session/delete")
+       (let* ((sid (gethash "sessionId" params))
+              (removed-session nil)
+              (removed-mem nil)
+              (removed-disk nil))
+         (if (not (valid-session-id-p sid))
+             (acp-send-error server id -32602 (format nil "Invalid sessionId: ~a" sid))
+             (progn
+               (bt:with-lock-held ((acp-state-lock server))
+                 (setf removed-session (gethash sid (acp-sessions server))
+                       (gethash sid (acp-deleted-sessions server)) t
+                       removed-mem (remhash sid (acp-sessions server))))
+               (acp-cancel-session server sid)
+               (when (and removed-session (session-worker-client removed-session))
+                 (ignore-errors (worker-close (session-worker-client removed-session))))
+               (setf removed-disk (session-delete sid))
+               (if (or removed-mem removed-disk)
+                   (acp-send-result server id (json-object))
+                   (acp-send-error server id -32602 (format nil "Unknown sessionId: ~a" sid)))))))
+      ((equal method "_session/steering")
+       (let ((sid (gethash "sessionId" params))
+             (prompt (gethash "prompt" params)))
+         (multiple-value-bind (text images) (acp-extract-prompt prompt)
+           (let* ((cwd (bt:with-lock-held ((acp-state-lock server))
+                         (let ((sess (gethash sid (acp-sessions server))))
+                           (if sess (session-cwd sess) (fs:cwd)))))
+                  (expanded (expand-skill-prompt text cwd))
+                  (injected
+                    (bt:with-lock-held ((acp-state-lock server))
+                      (when (gethash sid (acp-active-turns server))
+                        (push (list :role :user :content expanded :images images)
+                              (gethash sid (acp-steering-queues server)))
+                        t))))
+             (acp-send-result server id
+                              (json-object "outcome"
+                                           (if injected "injected" "promptRequired")))))))
+      ((equal method "session/list")
+       (acp-send-result server id (acp-list-sessions-payload server params)))
+      ((equal method "session/set_mode")
+       (let* ((sid (gethash "sessionId" params))
+              (mode (or (gethash "modeId" params) "normal"))
+              (session (bt:with-lock-held ((acp-state-lock server))
+                         (gethash sid (acp-sessions server)))))
+         (if session
+             (progn
+               (acp-apply-session-mode session mode)
+               (acp-send-config-options-update server session)
+               (acp-send-result server id (json-object)))
+             (acp-send-error server id -32602 "Unknown sessionId."))))
+      ((equal method "session/set_model")
+       (let* ((sid (gethash "sessionId" params))
+              (model (or (gethash "modelId" params) *default-model*))
+              (session (bt:with-lock-held ((acp-state-lock server))
+                         (gethash sid (acp-sessions server)))))
+         (if session
+             (progn
+               (acp-apply-session-model session model)
+               (acp-send-auth-status-update server (session-model session))
+               (acp-send-config-options-update server session)
+               (acp-send-usage-update server session)
+               (acp-send-result server id (json-object)))
+             (acp-send-error server id -32602 "Unknown sessionId."))))
+      ((equal method "session/set_config_option")
+       (let* ((sid (gethash "sessionId" params))
+              (cid (gethash "configId" params))
+              (val (gethash "value" params))
+              (session (bt:with-lock-held ((acp-state-lock server))
+                         (gethash sid (acp-sessions server)))))
+         (cond
+           ((null session)
+            (acp-send-error server id -32602 "Unknown sessionId."))
+           ((not (stringp val))
+            (acp-send-error server id -32602 (format nil "Expected string value for config option: ~a" cid)))
+           ((equal cid "mode")
+            (acp-apply-session-mode session val)
+            (acp-send-result server id (json-object "configOptions" (acp-config-options session))))
+           ((equal cid "model")
+            (acp-apply-session-model session val)
+            (acp-send-auth-status-update server (session-model session))
+            (acp-send-result server id (json-object "configOptions" (acp-config-options session)))
+            (acp-send-usage-update server session))
+           ((member cid '("thought_level" "effort") :test #'equal)
+            (if (valid-reasoning-effort-p val)
+                (progn
+                  (setf (session-reasoning-effort session) (string-downcase val))
+                  (when (session-messages session)
+                    (ignore-errors (session-save session)))
+                  (acp-send-result server id (json-object "configOptions" (acp-config-options session))))
+                (acp-send-error server id -32602 (format nil "Unsupported reasoning effort: ~a" val))))
+           (t
+            (acp-send-error server id -32602 (format nil "Unknown configId: ~a" cid))))))
+      ((equal method "session/prompt")
+       (let* ((sid (gethash "sessionId" params))
+              (prompt (gethash "prompt" params))
+              (session nil)
+              (already-active nil)
+              (cancel-flag nil))
+         (bt:with-lock-held ((acp-state-lock server))
+           (setf session (gethash sid (acp-sessions server)))
+           (when session
+             (if (gethash sid (acp-active-turns server))
+                 (setf already-active t)
+                 (setf cancel-flag (list nil)
+                       (gethash sid (acp-cancel-flags server)) cancel-flag
+                       (gethash sid (acp-active-turns server)) t))))
+         (cond
+           ((null session)
+            (acp-send-error server id -32602 "Unknown sessionId."))
+           (already-active
+            (acp-send-error server id -32000 "A prompt turn is already active for this session."))
+           ((acp-synchronous-p server)
+            (acp-run-prompt-turn server id session prompt cancel-flag))
+           (t
+            (handler-case
+                (bt:make-thread
+                 (lambda () (acp-run-prompt-turn server id session prompt cancel-flag))
+                 :name (format nil "cl-ag-turn-~a" sid))
+              (error (condition)
+                (bt:with-lock-held ((acp-state-lock server))
+                  (when (eq (gethash sid (acp-cancel-flags server)) cancel-flag)
+                    (remhash sid (acp-cancel-flags server))
+                    (remhash sid (acp-active-turns server))))
+                (acp-send-error server id -32603 (princ-to-string condition))))))))
+      ((equal method "session/cancel")
+       (let ((sid (gethash "sessionId" params)))
+         (when sid (acp-cancel-session server sid))))
+      (id
+       (acp-send-error server id -32601 (format nil "Method not found: ~a" method))))))
+
+(defun run-acp-server (&key (input *standard-input*) (output *standard-output*)
+                            llm-factory approver synchronous-p)
+  "Run the ACP JSON-RPC 2.0 server loop reading lines from INPUT and writing to OUTPUT."
+  (let ((server (make-instance 'acp-server
+                               :input input
+                               :output output
+                               :llm-factory llm-factory
+                               :approver approver
+                               :synchronous-p synchronous-p)))
+    (unwind-protect
+         (loop for line = (read-line input nil :eof)
+               until (eq line :eof)
+               when (plusp (length (string-trim '(#\Space #\Tab #\Return) line)))
+                 do (let ((parsed (handler-case (json:parse line)
+                                    (error (condition)
+                                      (acp-send-error server nil -32700 (princ-to-string condition))
+                                      nil))))
+                      (when parsed
+                        (if (hash-table-p parsed)
+                            (handler-case (acp-handle-message server parsed)
+                              (error (condition)
+                                (let ((req-id (gethash "id" parsed)))
+                                  (acp-send-error server req-id -32603 (princ-to-string condition)))))
+                            (acp-send-error server nil -32600 "JSON-RPC message must be an object.")))))
+      (let ((workers nil))
+        (bt:with-lock-held ((acp-state-lock server))
+          (maphash (lambda (sid sess)
+                     (declare (ignore sid))
+                     (when (session-worker-client sess)
+                       (push (session-worker-client sess) workers)))
+                   (acp-sessions server)))
+        (dolist (w workers)
+          (ignore-errors (worker-close w))))
+      (when *worker-client*
+        (ignore-errors (worker-close *worker-client*))))))

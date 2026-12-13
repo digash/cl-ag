@@ -1,0 +1,467 @@
+;;;; -*- mode: lisp -*-
+
+(in-package #:cl-ag)
+
+(defvar *llm-backend* nil
+  "Active CLOS LLM backend instance used by INVOKE.")
+
+(defstruct (tool-call-item (:conc-name tool-call-))
+  "One tool invocation requested by an LLM turn."
+  (id "" :type string)
+  (name "" :type string)
+  (arguments-json "{}" :type string)
+  (arguments nil))
+
+(defstruct (llm-response (:conc-name llm-response-))
+  "Normalized response from one LLM completion turn."
+  (text "" :type string)
+  (reasoning "" :type string)
+  (tool-calls nil :type list)
+  (input-tokens 0 :type integer)
+  (output-tokens 0 :type integer)
+  (thought-tokens 0 :type integer)
+  (cached-tokens 0 :type integer)
+  (cost-usd 0.0 :type real))
+
+(defclass base-llm ()
+  ((model :initarg :model :initform *default-model* :accessor llm-model)
+   (max-retries :initarg :max-retries :initform 2 :reader llm-max-retries))
+  (:documentation "Abstract CLOS base class for LLM backends."))
+
+(defclass responses-llm (base-llm)
+  ((key-variable :initarg :key-variable :initform "OPENAI_API_KEY" :reader llm-key-variable)
+   (base-url :initarg :base-url :initform nil :reader llm-base-url)
+   (reasoning-effort :initarg :reasoning-effort :initform nil :accessor llm-reasoning-effort)
+   (prompt-cache-key :initarg :prompt-cache-key :initform nil :accessor llm-prompt-cache-key)
+   (read-timeout :initarg :read-timeout :initform 180 :reader llm-read-timeout))
+  (:documentation "OpenAI Responses API streaming backend for direct and gateway requests."))
+
+(defclass anthropic-messages-llm (base-llm) ()
+  (:documentation "Direct Anthropic Messages API backend."))
+
+(defun provider-key-variable (provider)
+  "Return the credential variable for PROVIDER."
+  (cond ((equal provider "openai") "OPENAI_API_KEY")
+        ((equal provider "anthropic") "ANTHROPIC_API_KEY")
+        (t *gateway-key-variable*)))
+
+(defun provider-base-url (provider)
+  "Return the API root for PROVIDER."
+  (cond ((equal provider "openai") "https://api.openai.com/v1")
+        ((equal provider "anthropic") "https://api.anthropic.com/v1")
+        (t *gateway-base-url*)))
+
+(defclass mock-llm (base-llm)
+  ((handler :initarg :handler :reader mock-llm-handler))
+  (:documentation "Deterministic offline LLM backend invoking HANDLER for testing."))
+
+(defgeneric llm-complete (backend messages &key system tools on-text-delta on-thought-delta)
+  (:documentation "Run one completion request on BACKEND and return an LLM-RESPONSE struct."))
+
+(defun image-to-input-item (image)
+  "Convert internal IMAGE plist (:mime-type :data) into a Responses API input_image object."
+  (json-object "type" "input_image"
+               "image_url" (format nil "data:~a;base64,~a"
+                                   (getf image :mime-type)
+                                   (getf image :data))))
+
+(defun message-to-responses-items (message)
+  "Convert internal conversation MESSAGE plist into one or more Responses API input items."
+  (let ((role (getf message :role)))
+    (cond
+      ((eq role :user)
+       (let ((content (getf message :content))
+             (images (getf message :images)))
+         (list
+          (json-object
+           "role" "user"
+           "content"
+           (if images
+               (coerce
+                (cons (json-object "type" "input_text" "text" (or content ""))
+                      (mapcar #'image-to-input-item images))
+                'vector)
+               (or content ""))))))
+      ((eq role :assistant)
+       (let ((items nil)
+             (text (getf message :content))
+             (calls (getf message :tool-calls)))
+         (when (and text (plusp (length text)))
+           (push (json-object "role" "assistant" "content" text) items))
+         (dolist (call calls)
+           (push (json-object "type" "function_call"
+                              "call_id" (tool-call-id call)
+                              "name" (tool-call-name call)
+                              "arguments" (tool-call-arguments-json call))
+                 items))
+         (nreverse items)))
+      ((eq role :tool-result)
+       (let ((call-id (getf message :tool-call-id))
+             (text (or (getf message :content) ""))
+             (images (getf message :images)))
+         (if images
+             (list (json-object "type" "function_call_output"
+                                "call_id" call-id
+                                "output" text)
+                   (json-object
+                    "role" "user"
+                    "content"
+                    (coerce
+                     (cons (json-object "type" "input_text"
+                                        "text" (format nil "Image returned by tool call ~a:" call-id))
+                           (mapcar #'image-to-input-item images))
+                     'vector)))
+             (list (json-object "type" "function_call_output"
+                                "call_id" call-id
+                                "output" text)))))
+      (t nil))))
+
+(defun build-responses-payload (backend messages system tools &key (stream t))
+  "Construct the JSON payload for OpenAI Responses API from MESSAGES, SYSTEM, and TOOLS."
+  (let* ((input (loop for msg in messages append (message-to-responses-items msg)))
+         (payload (json-object
+                  "model" (llm-model backend)
+                  "input" (coerce input 'vector)
+                  "stream" (if stream t nil))))
+    (when (and system (plusp (length system)))
+      (setf (gethash "instructions" payload) system))
+    (when tools
+      (setf (gethash "tools" payload)
+            (coerce (loop for tool in tools
+                          collect (json-object
+                                   "type" "function"
+                                   "name" (getf tool :name)
+                                   "description" (getf tool :description)
+                                   "parameters" (getf tool :parameters)))
+                    'vector)))
+    (when (and tools (typep backend 'responses-llm)
+               (equal (llm-key-variable backend) "OPENAI_API_KEY"))
+      (loop for tool across (gethash "tools" payload)
+            do (setf (gethash "strict" tool) nil)))
+    (when (typep backend 'responses-llm)
+      (let ((effort (llm-reasoning-effort backend))
+            (cache-key (llm-prompt-cache-key backend)))
+        (when (and (stringp effort)
+                   (plusp (length effort))
+                   (not (member effort '("off" "default") :test #'string-equal)))
+          (setf (gethash "reasoning" payload)
+                (json-object "effort" (string-downcase effort))))
+        (when (and (stringp cache-key) (plusp (length cache-key)))
+          (setf (gethash "prompt_cache_key" payload) cache-key))))
+    payload))
+
+(defun parse-tool-arguments-safe (raw-json)
+  "Parse RAW-JSON tool arguments into a hash table, defaulting to an empty table on blank input."
+  (let ((trimmed (string-trim '(#\Space #\Tab #\Newline #\Return) (or raw-json ""))))
+    (if (zerop (length trimmed))
+        (make-hash-table :test #'equal)
+        (handler-case (let ((parsed (json:parse trimmed)))
+                        (if (hash-table-p parsed) parsed (json-object "_raw" parsed)))
+          (error () (json-object "_raw" trimmed))))))
+
+(defun parse-non-streaming-responses-body (body)
+  "Parse a complete JSON Responses API BODY string into an LLM-RESPONSE struct."
+  (let* ((data (json:parse body))
+         (text-out (make-string-output-stream))
+         (reason-out (make-string-output-stream))
+         (calls nil)
+         (output (gethash "output" data))
+         (usage (gethash "usage" data)))
+    (when (vectorp output)
+      (loop for item across output
+            for kind = (gethash "type" item)
+            do (cond
+                 ((string= kind "message")
+                  (let ((parts (gethash "content" item)))
+                    (when (vectorp parts)
+                      (loop for part across parts
+                            when (member (gethash "type" part) '("output_text" "text") :test #'equal)
+                              do (write-string (or (gethash "text" part) "") text-out)))))
+                 ((string= kind "reasoning")
+                  (let ((summary (gethash "summary" item)))
+                    (when (vectorp summary)
+                      (loop for part across summary
+                            when (stringp (gethash "text" part))
+                              do (write-string (gethash "text" part) reason-out)))))
+                 ((string= kind "function_call")
+                  (let ((args-json (or (gethash "arguments" item) "{}")))
+                    (push (make-tool-call-item
+                           :id (or (gethash "call_id" item) (gethash "id" item) "")
+                           :name (or (gethash "name" item) "")
+                           :arguments-json args-json
+                           :arguments (parse-tool-arguments-safe args-json))
+                          calls))))))
+    (let ((text (get-output-stream-string text-out)))
+      (when (and (zerop (length text)) (stringp (gethash "output_text" data)))
+        (setf text (gethash "output_text" data)))
+      (make-llm-response
+       :text text
+       :reasoning (get-output-stream-string reason-out)
+       :tool-calls (nreverse calls)
+       :input-tokens (or (and (hash-table-p usage) (gethash "input_tokens" usage)) 0)
+       :output-tokens (or (and (hash-table-p usage) (gethash "output_tokens" usage)) 0)
+       :thought-tokens (or (json-get usage "output_tokens_details" "reasoning_tokens") 0)
+       :cached-tokens (or (json-get usage "input_tokens_details" "cached_tokens") 0)
+       :cost-usd (or (and (hash-table-p usage)
+                          (realp (gethash "cost" usage))
+                          (coerce (gethash "cost" usage) 'double-float))
+                     0.0d0)))))
+
+(defun parse-responses-sse-stream (stream &key on-text-delta on-thought-delta)
+  "Consume an OpenAI Responses API SSE STREAM and return an LLM-RESPONSE struct."
+  (let ((text-out (make-string-output-stream))
+        (reason-out (make-string-output-stream))
+        (calls-by-item (make-hash-table :test #'equal))
+        (call-order nil)
+        (input-tokens 0)
+        (output-tokens 0)
+        (thought-tokens 0)
+        (cached-tokens 0)
+        (cost-usd 0.0d0))
+    (read-sse-events
+     stream
+     (lambda (event-kind raw-data)
+       (let* ((data (handler-case (json:parse raw-data) (error () nil)))
+              (type (or (and (hash-table-p data) (gethash "type" data)) event-kind)))
+         (when (hash-table-p data)
+           (cond
+             ((string= type "response.output_text.delta")
+              (let ((delta (or (gethash "delta" data) "")))
+                (when (plusp (length delta))
+                  (write-string delta text-out)
+                  (when on-text-delta (funcall on-text-delta delta)))))
+             ((member type '("response.reasoning_summary_text.delta" "response.reasoning.delta")
+                      :test #'equal)
+              (let ((delta (or (gethash "delta" data) "")))
+                (when (plusp (length delta))
+                  (write-string delta reason-out)
+                  (when on-thought-delta (funcall on-thought-delta delta)))))
+             ((string= type "response.output_item.added")
+              (let ((item (gethash "item" data)))
+                (when (and (hash-table-p item) (equal (gethash "type" item) "function_call"))
+                  (let* ((item-id (or (gethash "id" item) (gethash "call_id" item)
+                                      (format nil "call-~d" (length call-order))))
+                         (call-id (or (gethash "call_id" item) item-id))
+                         (entry (list :id call-id
+                                      :name (or (gethash "name" item) "")
+                                      :args (make-string-output-stream)
+                                      :final-args nil)))
+                    (when (stringp (gethash "arguments" item))
+                      (write-string (gethash "arguments" item) (getf entry :args)))
+                    (setf (gethash item-id calls-by-item) entry)
+                    (push item-id call-order)))))
+             ((string= type "response.function_call_arguments.delta")
+              (let* ((item-id (gethash "item_id" data))
+                     (entry (and item-id (gethash item-id calls-by-item)))
+                     (delta (or (gethash "delta" data) "")))
+                (when entry
+                  (write-string delta (getf entry :args)))))
+             ((string= type "response.output_item.done")
+              (let ((item (gethash "item" data)))
+                (when (and (hash-table-p item) (equal (gethash "type" item) "function_call"))
+                  (let* ((item-id (or (gethash "id" item) (gethash "call_id" item)))
+                         (entry (and item-id (gethash item-id calls-by-item))))
+                    (if entry
+                        (let ((existing (get-output-stream-string (getf entry :args))))
+                          (setf (getf entry :final-args)
+                                (if (plusp (length existing))
+                                    existing
+                                    (or (gethash "arguments" item) "{}"))
+                                (gethash item-id calls-by-item) entry))
+                        (let ((call-id (or (gethash "call_id" item) item-id "")))
+                          (setf (gethash item-id calls-by-item)
+                                (list :id call-id
+                                      :name (or (gethash "name" item) "")
+                                      :final-args (or (gethash "arguments" item) "{}")))
+                          (push item-id call-order)))))))
+             ((string= type "response.completed")
+              (let ((resp (gethash "response" data)))
+                (when (hash-table-p resp)
+                  (let ((usage (gethash "usage" resp)))
+                    (when (hash-table-p usage)
+                      (setf input-tokens (or (gethash "input_tokens" usage) input-tokens)
+                            output-tokens (or (gethash "output_tokens" usage) output-tokens)
+                            thought-tokens (or (json-get usage "output_tokens_details" "reasoning_tokens")
+                                               thought-tokens)
+                            cached-tokens (or (json-get usage "input_tokens_details" "cached_tokens")
+                                              cached-tokens))
+                      (when (realp (gethash "cost" usage))
+                        (setf cost-usd (coerce (gethash "cost" usage) 'double-float))))))))
+             ((member type '("error" "response.failed") :test #'equal)
+              (error 'cl-ag-error
+                     :format-control "Responses stream error: ~a"
+                     :format-arguments (list (or (json-get data "error" "message")
+                                                 (json-get data "response" "error" "message")
+                                                 raw-data))))))))
+     :cancel-check #'cancelled-p)
+    (let ((calls
+            (loop for item-id in (nreverse call-order)
+                  for entry = (gethash item-id calls-by-item)
+                  for raw-args = (or (getf entry :final-args)
+                                     (and (getf entry :args)
+                                          (get-output-stream-string (getf entry :args)))
+                                     "{}")
+                  collect (make-tool-call-item
+                           :id (getf entry :id)
+                           :name (getf entry :name)
+                           :arguments-json raw-args
+                           :arguments (parse-tool-arguments-safe raw-args)))))
+      (make-llm-response
+       :text (get-output-stream-string text-out)
+       :reasoning (get-output-stream-string reason-out)
+       :tool-calls calls
+       :input-tokens input-tokens
+       :output-tokens output-tokens
+       :thought-tokens thought-tokens
+       :cached-tokens cached-tokens
+       :cost-usd cost-usd))))
+
+(defun non-retryable-http-error-p (condition)
+  "Return true when CONDITION is a Dexador 4xx error other than 429 Too Many Requests."
+  (let ((status (ignore-errors (uiop:symbol-call '#:dexador '#:response-status condition))))
+    (and (integerp status) (<= 400 status 499) (/= status 429))))
+
+(defmethod llm-complete ((backend responses-llm) messages
+                         &key system tools on-text-delta on-thought-delta)
+  "Stream one OpenAI Responses API completion with retries.
+Retries only transient failures before any text or thought delta has been emitted."
+  (let* ((base (string-right-trim "/" (or (llm-base-url backend) (provider-base-url "openai"))))
+         (url (format nil "~a/responses" base))
+         (payload (build-responses-payload backend messages system tools :stream t))
+         (attempts (1+ (max 0 (llm-max-retries backend)))))
+    (loop for attempt from 1 to attempts
+          do (when (cancelled-p)
+               (error 'agent-aborted :format-control "LLM request cancelled."))
+             (let* ((emitted-delta-p nil)
+                    (wrapped-text (when on-text-delta
+                                    (lambda (delta)
+                                      (when (and (stringp delta) (plusp (length delta)))
+                                        (setf emitted-delta-p t))
+                                      (funcall on-text-delta delta))))
+                    (wrapped-thought (when on-thought-delta
+                                       (lambda (delta)
+                                         (when (and (stringp delta) (plusp (length delta)))
+                                           (setf emitted-delta-p t))
+                                         (funcall on-thought-delta delta)))))
+               (handler-case
+                   (multiple-value-bind (body-or-stream status)
+                       (http-post-json url payload
+                                       :bearer-token (required-api-key (llm-key-variable backend))
+                                       :want-stream t
+                                       :read-timeout (llm-read-timeout backend))
+                     (when (and (integerp status) (>= status 400))
+                       (let ((err-text (if (streamp body-or-stream)
+                                           (unwind-protect (uiop:slurp-stream-string body-or-stream)
+                                             (ignore-errors (close body-or-stream)))
+                                           (princ-to-string body-or-stream))))
+                         (if (and (< attempt attempts) (or (= status 429) (>= status 500)))
+                             (sleep (* 0.5 attempt))
+                             (error 'cl-ag-error
+                                    :format-control "Responses HTTP ~d: ~a"
+                                    :format-arguments (list status err-text)))))
+                     (when (or (null status) (< status 400))
+                       (return
+                         (if (streamp body-or-stream)
+                             (unwind-protect
+                                  (parse-responses-sse-stream body-or-stream
+                                                              :on-text-delta wrapped-text
+                                                              :on-thought-delta wrapped-thought)
+                               (ignore-errors (close body-or-stream)))
+                             (let ((resp (parse-non-streaming-responses-body body-or-stream)))
+                               (when (and wrapped-text (plusp (length (llm-response-text resp))))
+                                 (funcall wrapped-text (llm-response-text resp)))
+                               resp)))))
+                 (agent-aborted (c) (error c))
+                 (cl-ag-error (c) (error c))
+                 (error (c)
+                   (if (and (< attempt attempts)
+                            (not emitted-delta-p)
+                            (not (non-retryable-http-error-p c)))
+                       (sleep (* 0.5 attempt))
+                       (error c))))))))
+
+(defmethod llm-complete ((backend mock-llm) messages
+                         &key system tools on-text-delta on-thought-delta)
+  "Invoke MOCK-LLM's deterministic handler and emit optional streaming callbacks."
+  (when (cancelled-p)
+    (error 'agent-aborted :format-control "Mock LLM request cancelled."))
+  (let ((resp (funcall (mock-llm-handler backend) messages
+                       :system system :tools tools
+                       :on-text-delta on-text-delta
+                       :on-thought-delta on-thought-delta)))
+    (etypecase resp
+      (llm-response
+       (when (and on-text-delta (plusp (length (llm-response-text resp))))
+         (funcall on-text-delta (llm-response-text resp)))
+       resp)
+      (string
+       (when on-text-delta (funcall on-text-delta resp))
+       (make-llm-response :text resp)))))
+
+(defun anthropic-content (message)
+  "Encode the text and images of MESSAGE as Anthropic content blocks."
+  (let ((text (getf message :content)))
+    (append (when (and text (plusp (length text)))
+              (list (json-object "type" "text" "text" text)))
+            (loop for image in (getf message :images)
+                  collect (json-object "type" "image"
+                                       "source" (json-object "type" "base64"
+                                                             "media_type" (getf image :mime-type)
+                                                             "data" (getf image :data)))))))
+
+(defun anthropic-message (message)
+  "Encode one conversation MESSAGE, preserving tool IDs across replies."
+  (let* ((role (getf message :role))
+         (blocks (anthropic-content message))
+         (content
+           (ecase role
+             (:user blocks)
+             (:assistant
+              (append blocks
+                      (loop for call in (getf message :tool-calls)
+                            collect (json-object "type" "tool_use" "id" (tool-call-id call)
+                                                 "name" (tool-call-name call)
+                                                 "input" (tool-call-arguments call)))))
+             (:tool-result
+              (list (json-object "type" "tool_result" "tool_use_id" (getf message :tool-call-id)
+                                 "content" (coerce blocks 'vector)))))))
+    (json-object "role" (if (eq role :assistant) "assistant" "user")
+                 "content" (coerce content 'vector))))
+
+(defmethod llm-complete ((backend anthropic-messages-llm) messages
+                         &key system tools on-text-delta on-thought-delta)
+  "Request an Anthropic completion and return text, tool calls and token usage."
+  (declare (ignore on-thought-delta))
+  (let ((payload (json-object "model" (llm-model backend) "max_tokens" 8192
+                              "messages" (map 'vector #'anthropic-message messages))))
+    (when system (setf (gethash "system" payload) system))
+    (when tools
+      (setf (gethash "tools" payload)
+            (coerce (loop for tool in tools
+                          collect (json-object "name" (getf tool :name)
+                                               "description" (getf tool :description)
+                                               "input_schema" (getf tool :parameters))) 'vector)))
+    (multiple-value-bind (body status)
+        (http-post-json (concatenate 'string (provider-base-url "anthropic") "/messages")
+                        payload :headers (list (cons "anthropic-version" "2023-06-01")
+                                               (cons "x-api-key" (required-api-key "ANTHROPIC_API_KEY"))))
+      (unless (= status 200)
+        (error 'cl-ag-error :format-control "Anthropic HTTP ~d" :format-arguments (list status)))
+      (let* ((response (json:parse body))
+             (blocks (gethash "content" response))
+             (text (with-output-to-string (out)
+                     (loop for block across blocks
+                           when (equal (gethash "type" block) "text")
+                             do (write-string (gethash "text" block) out)))))
+        (when (equal (gethash "stop_reason" response) "max_tokens")
+          (error 'cl-ag-error :format-control "Anthropic response reached the output token limit."))
+        (when (and on-text-delta (plusp (length text))) (funcall on-text-delta text))
+        (make-llm-response
+         :text text :input-tokens (or (json-get response "usage" "input_tokens") 0)
+         :output-tokens (or (json-get response "usage" "output_tokens") 0)
+         :tool-calls (loop for block across blocks
+                           when (equal (gethash "type" block) "tool_use")
+                             collect (make-tool-call-item
+                                      :id (gethash "id" block) :name (gethash "name" block)
+                                      :arguments (gethash "input" block)
+                                      :arguments-json (json:stringify (gethash "input" block)))))))))
