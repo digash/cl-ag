@@ -1,0 +1,13 @@
+{
+  "providers": {
+    "openai": {
+      "models": [
+        {"id": "gpt-6.2-sol", "cost": {"input": 1, "output": 2}},
+        {"id": "gpt-4o", "reasoning": false}
+      ]
+    },
+    "anthropic": {
+      "models": [{"id": "claude-opus-5-5", "reasoning": false}]
+    }
+  }
+}

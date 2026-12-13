@@ -1,0 +1,74 @@
+#+title: cl-ag
+
+CL-AG is a Common Lisp coding agent for Linux. The same SBCL executable
+runs the terminal client, the Agent Client Protocol (ACP) server and the
+isolated Lisp evaluator.
+
+* Build and run
+
+From a checkout with Guix installed, build the local sources and run the
+offline checks. The package runs both self-tests during the build.
+
+#+begin_src sh
+guix build -f guix.scm
+guix build -L modules cl-ag
+guix shell -f guix.scm -- cl-ag --self-test
+guix shell -f guix.scm -- cl-ag --worker --self-test
+#+end_src
+
+For a fixed Guix revision use =guix time-machine -C ci/channels.scm --
+build -f guix.scm=. The package definition in =(cl-ag packages agent)=
+resolves its sources relative to the checkout. The companion module
+=(cl-ag packages lisp)= supplies the worker's table and collection libraries.
+
+* Install the private channel
+
+Load a GitHub-authorized key into the SSH agent. The =channel.scm= file
+adds the signed channel to Guix's default channels. To keep an existing
+channel set, add its =cl-ag= entry to that list.
+
+#+begin_src sh
+guix pull -C channel.scm
+guix install cl-ag
+#+end_src
+
+The channel exposes =modules/= through =.guix-channel=. Guix authenticates
+commits with the public key on the separate =keyring= branch.
+
+* Models and tools
+
+Set =OPENAI_API_KEY= or =ANTHROPIC_API_KEY= in the launching environment.
+With =pass= installed the corresponding fallback entries are
+=openai.com/api-key= and =anthropic.com/api-key=. CL-AG reads the first
+line and caches it for the process lifetime.
+
+#+begin_src sh
+cl-ag
+cl-ag --model claude-opus-5-5
+cl-ag --plan -p "Summarize this checkout"
+cl-ag --acp
+#+end_src
+
+New sessions default to =gpt-6.2-sol=. Use =/model= followed by an ID to
+switch providers, =/usage= for the session and =/usage all= for saved
+sessions. The next request includes the session's prior messages.
+Set =CL_AG_MODELS_FILE= or create =~/.config/cl-ag/models.json= for a
+custom catalog. Each entry in =providers.openai.models= or
+=providers.anthropic.models= has an =id= and optional =name=, =reasoning=,
+=contextWindow=, =maxTokens= and per-million-token =cost= rates.
+
+Normal mode prompts for approval when a command needs review. Plan mode
+restricts tools to read-only operations. The worker uses the installed
+Guix store closure for namespace isolation. For the Guix container backend,
+set =CL_AG_WORKER_SANDBOX= to =guix=. During local development,
+=CL_AG_GUIX_LOAD_PATH= can point to the checkout's =modules= directory.
+
+* Tests
+
+The first suite exercises the controller and ACP with offline fixtures.
+The second drives the built worker over its standard input and output.
+
+#+begin_src sh
+guix shell -D -f guix.scm -- sbcl --script tests/cl-ag.lisp
+ciel --no-userinit tests/cl-ag-worker.lisp "$(guix build -f guix.scm)/bin/cl-ag"
+#+end_src

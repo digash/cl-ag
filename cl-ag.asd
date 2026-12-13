@@ -1,0 +1,71 @@
+;;;; -*- mode: lisp -*-
+
+(asdf:defsystem #:cl-ag
+  :description "Common Lisp coding agent with isolated SBCL worker, Jaz-style hooks, supervised commands, MCP client, and native ACP server."
+  :author "Dimitry Gashinsky"
+  :license "BSD-3-Clause"
+  :serial t
+  :depends-on (#:dexador
+               #:sb-posix
+               #:sb-bsd-sockets
+               #:uiop
+               #:pathname-utils
+               #:access
+               #:alexandria
+               #:serapeum
+               #:arrow-macros
+               #:cl-ppcre
+               #:cl-ppcre-unicode
+               #:str
+               #:lparallel
+               #:mmap
+               #:com.inuoe.jzon
+               #:cl-json-pointer/synonyms
+               #:cl-yaml
+               #:cl-csv
+               #:data-table
+               #:cl-csv-data-table
+               #:plump
+               #:clss
+               #:lquery
+               #:diff
+               #:cl-base64
+               #:ironclad
+               #:chipz
+               #:salza2
+               #:archive
+               #:zip
+               #:sqlite
+               #:sxql
+               #:local-time
+               #:periods
+               #:parse-number
+               #:quri
+               #:pngload
+               #:fset
+               #:file-attributes
+               #:file-notify
+               #:trivia
+               #:metabang-bind
+               #:trivial-do
+               #:repl-utilities
+               #:bordeaux-threads
+               #:dissect
+               #:trivial-gray-streams)
+  :pathname "src"
+  :components ((:file "package")
+               (:file "contain")
+               (:file "fs")
+               (:file "worker")
+               (:file "http")
+               (:file "policy")
+               (:file "approver")
+               (:file "command")
+               (:file "llm")
+               (:file "hooks")
+               (:file "mcp")
+               (:file "worker-client")
+               (:file "tools")
+               (:file "kernel")
+               (:file "acp")
+               (:file "main")))
