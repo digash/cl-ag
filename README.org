@@ -81,6 +81,45 @@ sends the gateway key only to the gateway's own host. A site extension
 supplies the approver by setting =cl-ag:*approver*= globally; the controller
 uses it for every session and for calls forwarded from the image.
 
+* MCP servers
+
+The MCP configuration is the file named by =CL_AG_MCP_PATH=, or else
+=~/.config/cl-ag/mcp.json=. Each server has a =url=, an optional
+=description= and an optional =tokenVariable=. The client speaks
+Streamable HTTP only, and plain HTTP only to a loopback host. A server with
+a =tokenVariable= is sent the value of that environment variable as its
+bearer token, and no other server is sent it. The variable is removed from
+the image's environment and from host programs', so only the controller
+holds it. A server without one gets the gateway key when it is on the
+gateway's host, and no token otherwise.
+
+cl-mcp runs as a standalone service. Start its HTTP server with a token
+taken from the variable, from its own SBCL:
+
+#+begin_src lisp
+(asdf:load-system :cl-mcp)
+(cl-mcp:start-http-server :port 3000 :token (sb-posix:getenv "CL_MCP_TOKEN"))
+#+end_src
+
+Then register it, with =CL_MCP_TOKEN= holding the same value in the
+environment that starts =cl-ag=:
+
+#+begin_src json
+{
+  "mcpServers": {
+    "cl-mcp": {
+      "url": "http://127.0.0.1:3000/mcp",
+      "description": "Common Lisp editing, search, REPL and tests",
+      "tokenVariable": "CL_MCP_TOKEN"
+    }
+  }
+}
+#+end_src
+
+cl-mcp's =repl-eval=, =load-system= and =run-tests= act on cl-mcp's own
+image, outside the sandbox. Its mutating tools, such as =lisp-edit-form= and
+=repl-eval=, are judged in =auto= like any mutating MCP call.
+
 * One image per project
 
 The first =cl-ag --acp= for a project starts its controller, =cl-ag

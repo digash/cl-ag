@@ -173,6 +173,11 @@ through =mcp_search= and =mcp_call= like any other MCP server.
   evaluator. The new code is glue: the sandbox changes, the relay, the
   forwarding, the meter, the modes and the dump.
 
+Tested with cl-mcp 4.0.0 at commit =a27057d=, its HTTP server started with a
+token: =mcp_search= listed its tools, =fs-list-directory= and =fs-read-file=
+ran, =repl-eval= and =lisp-edit-form= were denied in auto with no approver and
+ran in bypass, and only cl-mcp's own token was sent to it.
+
 The prompt shrinks to a description of the runtime. A project's =AGENTS.md=
 still makes up most of the prefix.
 
@@ -354,7 +359,11 @@ These were raised during the review and are not yet decided.
    unjudged in both modes. cl-mcp's HTTP server takes a bearer token, off by
    default. Recommended: start it with a token only the controller holds, or
    have the controller reach cl-mcp over stdio, which opens no port. Found by
-   reading the code; not tested.
+   reading the code; not tested. Settled with the first: a server's
+   =tokenVariable= in the MCP configuration names the controller's variable
+   holding its token, which is sent to that server only and scrubbed from the
+   image's environment. Tested against cl-mcp 4.0.0: a request without the
+   token got HTTP 401.
 4. The MCP client sends the gateway bearer token to every server it calls. It
    must not send it to cl-mcp. Pin the token to the gateway host.
 
@@ -372,9 +381,6 @@ interpreters.
 - That an SBCL image dumped inside the container restarts under =guix shell=.
 - The whole-file-system expose on a foreign distribution.
 - That store programs such as git run inside the sandbox.
-- That cl-mcp serves its tools to cl-ag's MCP client. cl-ag sends protocol
-  version 2025-03-26, which cl-mcp's README lists as supported; the pairing is
-  untested.
 - That an image restarted from a dump re-enters the sandbox cleanly.
 - How agent-shell handles live updates from a turn it did not start.
 - That a gateway gives Claude models prompt caching and reasoning over the
