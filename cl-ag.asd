@@ -51,7 +51,15 @@
                #:repl-utilities
                #:bordeaux-threads
                #:dissect
-               #:trivial-gray-streams)
+               #:trivial-gray-streams
+               #:slynk
+               #:slynk/arglists
+               #:slynk/fancy-inspector
+               #:slynk/package-fu
+               #:slynk/mrepl
+               #:slynk/trace-dialog
+               #:slynk/stickers
+               #:slynk/indentation)
   :pathname "src"
   :components ((:file "package")
                (:file "fs")
