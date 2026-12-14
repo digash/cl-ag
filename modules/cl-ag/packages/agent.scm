@@ -44,7 +44,6 @@
                       "--eval" "(asdf:load-asd (truename \"cl-ag.asd\"))"
                       "--eval" "(asdf:load-system :cl-ag)"
                       #$@(if extension (list "--load" extension) '())
-                      "--eval" "(cl-ag-contain:warm-up)"
                       "--eval" "(sb-ext:save-lisp-and-die \"cl-ag\"
                                  :executable t :toplevel #'cl-ag:main
                                  :save-runtime-options t)")))

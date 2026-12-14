@@ -300,8 +300,7 @@
                      (worker-eval client
                                   (gethash "code" args)
                                   :timeout (or (gethash "timeout" args) 60)
-                                  :reset (gethash "reset" args)
-                                  :read-only (or *read-only-mode* fs:*read-only-p*))
+                                  :reset (gethash "reset" args))
                    (list :ok ok :text text :images images :diff diff)))))
    (make-tool-spec
     :name "invoke"
