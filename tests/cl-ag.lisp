@@ -401,6 +401,55 @@ data: [DONE]~%~%"))
         (assert (string= "2026-12-01T00:00:00Z" (cl-ag::session-updated-at legacy)))
         (assert (string= cl-ag:*default-reasoning-effort* (cl-ag::session-reasoning-effort legacy)))))))
 
+(defun check-mcp-server-token (root)
+  "Verify a server's tokenVariable token goes to that server alone, the gateway key goes only to
+the gateway host, and the token variable is scrubbed from child environments."
+  (let ((cfg-path (namestring (merge-pathnames "mcp-token.json" root)))
+        (sent nil)
+        (old-key (sb-posix:getenv "CL_AG_GATEWAY_KEY"))
+        (old-auth (sb-posix:getenv "CL_MCP_AUTH")))
+    (write-text cfg-path
+                (json:stringify
+                 (cl-ag:json-object
+                  "mcpServers"
+                  (cl-ag:json-object
+                   "cl-mcp" (cl-ag:json-object "url" "http://127.0.0.1:3000/mcp"
+                                               "tokenVariable" "CL_MCP_AUTH")
+                   "gateway" (cl-ag:json-object "url" "https://gateway.example.test/mcp")
+                   "other" (cl-ag:json-object "url" "https://mcp.example.test/mcp")))))
+    (sb-posix:setenv "CL_AG_GATEWAY_KEY" "gateway-secret" 1)
+    (sb-posix:setenv "CL_MCP_AUTH" "cl-mcp-secret" 1)
+    (unwind-protect
+         (let* ((mgr (cl-ag:load-mcp-config cfg-path))
+                (cl-ag:*mcp-manager* mgr)
+                (cl-ag:*gateway-base-url* "https://gateway.example.test/v1")
+                (cl-ag:*http-request-fn*
+                  (lambda (url &key headers body &allow-other-keys)
+                    (let* ((req (json:parse body))
+                           (id (gethash "id" req)))
+                      (push (cons url (cdr (assoc "Authorization" headers :test #'string-equal)))
+                            sent)
+                      (if id
+                          (values (json:stringify
+                                   (cl-ag:json-object "jsonrpc" "2.0" "id" id
+                                                      "result" (cl-ag:json-object "tools" (vector))))
+                                  200 nil)
+                          (values "" 202 nil))))))
+           (dolist (name '("cl-mcp" "gateway" "other"))
+             (cl-ag:mcp-call-tool mgr name "fs-read-file" (cl-ag:json-object)))
+           (flet ((tokens-sent-to (url)
+                    "Return the distinct Authorization values sent to URL."
+                    (remove-duplicates (mapcar #'cdr (remove url sent :key #'car :test-not #'string=))
+                                       :test #'equal)))
+             (assert (equal '("Bearer cl-mcp-secret") (tokens-sent-to "http://127.0.0.1:3000/mcp")))
+             (assert (equal '("Bearer gateway-secret") (tokens-sent-to "https://gateway.example.test/mcp")))
+             (assert (equal '(nil) (tokens-sent-to "https://mcp.example.test/mcp"))))
+           (let ((env (cl-ag::scrubbed-child-environment)))
+             (assert (not (some (lambda (e) (uiop:string-prefix-p "CL_MCP_AUTH=" e)) env)))
+             (assert (not (some (lambda (e) (search "cl-mcp-secret" e)) env)))))
+      (if old-key (sb-posix:setenv "CL_AG_GATEWAY_KEY" old-key 1) (sb-posix:unsetenv "CL_AG_GATEWAY_KEY"))
+      (if old-auth (sb-posix:setenv "CL_MCP_AUTH" old-auth 1) (sb-posix:unsetenv "CL_MCP_AUTH")))))
+
 (defun check-mcp-client (root)
   "Verify Streamable HTTP MCP initialization, session header tracking, search, call, and host guard."
   (let ((cfg-path (namestring (merge-pathnames "mcp.json" root))))
@@ -1768,6 +1817,7 @@ other, and the image outlives both clients."
            (check-tool-callback-interruptions root)
            (check-kernel-hooks-recursion-and-session root)
            (check-mcp-client root)
+           (check-mcp-server-token root)
            (check-acp-server root)
            (check-acp-extended-features root)
            (check-acp-and-session-stability root)
