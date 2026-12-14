@@ -409,13 +409,23 @@ streams incremental chunks to the controller."))
   (format t "PASS: cl-ag worker self-test.~%")
   (sb-ext:exit :code 0))
 
+(defun start-slynk (state-dir)
+  "Start Slynk on a free localhost port, write the port to STATE-DIR/slynk-port, and return it."
+  (let ((port (slynk:create-server :port 0 :dont-close t)))
+    (with-open-file (out (format nil "~a/slynk-port" (string-right-trim "/" state-dir))
+                         :direction :output :if-exists :supersede)
+      (format out "~d~%" port))
+    port))
+
 (defun main ()
-  "Entrypoint for cl-ag --worker: --self-test, --stdio, optional --cwd DIR, or default FD 3/4 server."
+  "Entrypoint for cl-ag --worker: --self-test, --stdio, optional --cwd DIR, optional --state-dir
+DIR (starts Slynk and writes its port there), or default FD 3/4 server."
   (let* ((args (rest sb-ext:*posix-argv*))
          (stdio-p (member "--stdio" args :test #'string=))
          (self-test-p (member "--self-test" args :test #'string=))
          (cwd-tail (member "--cwd" args :test #'string=))
-         (start-cwd (when (and cwd-tail (second cwd-tail)) (second cwd-tail))))
+         (start-cwd (when (and cwd-tail (second cwd-tail)) (second cwd-tail)))
+         (state-dir (second (member "--state-dir" args :test #'string=))))
     (when self-test-p
       (run-self-test))
     (load-policy)
@@ -429,6 +439,8 @@ streams incremental chunks to the controller."))
                                 *standard-output*
                                 (sb-sys:make-fd-stream 4 :output t :buffering :line
                                                          :external-format :utf-8)))
+    (when state-dir
+      (start-slynk state-dir))
     (let ((in (if stdio-p
                   *standard-input*
                   (sb-sys:make-fd-stream 3 :input t :external-format :utf-8))))

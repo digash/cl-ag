@@ -1,4 +1,5 @@
 (load (merge-pathnames "support.lisp" *load-truename*))
+(require :sb-bsd-sockets)
 
 (defpackage :cl-ag-worker-tests
   (:use :cl :test-support)
@@ -8,10 +9,10 @@ Exercises cl-ag --worker under PATH=\"\" over the NDJSON protocol."))
 
 (in-package :cl-ag-worker-tests)
 
-(defun start-worker (binary dir)
-  "Spawn BINARY --worker --stdio in DIR with an empty PATH."
+(defun start-worker (binary dir &rest args)
+  "Spawn BINARY --worker --stdio with extra ARGS in DIR with an empty PATH."
   (uiop:launch-program
-   (list "env" "-i" (format nil "HOME=~a" (uiop:getenv "HOME")) binary "--worker" "--stdio")
+   (list* "env" "-i" (format nil "HOME=~a" (uiop:getenv "HOME")) binary "--worker" "--stdio" args)
    :directory dir
    :input :stream
    :output :stream
@@ -331,9 +332,53 @@ EVALUATE accepts Lisp source and returns a decoded result frame; ROOT is scratch
            (assert (string= "bye" (gethash "type" (read-json proc)))))
       (ignore-errors (uiop:terminate-process proc)))))
 
+(defun slynk-eval (port code)
+  "Send CODE to Slynk on 127.0.0.1:PORT as one interactive-eval request and return its reply text."
+  (let ((socket (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
+    (sb-bsd-sockets:socket-connect socket #(127 0 0 1) port)
+    (unwind-protect
+         (let ((stream (sb-bsd-sockets:socket-make-stream socket :input t :output t
+                                                                 :element-type '(unsigned-byte 8))))
+           (let ((octets (sb-ext:string-to-octets
+                          (format nil "(:emacs-rex (slynk:interactive-eval ~s) \"CL-USER\" t 1)" code)
+                          :external-format :utf-8)))
+             (write-sequence (map 'vector #'char-code (format nil "~6,'0x" (length octets))) stream)
+             (write-sequence octets stream)
+             (finish-output stream))
+           (loop for header = (make-array 6 :element-type '(unsigned-byte 8))
+                 do (read-sequence header stream)
+                 do (let ((body (make-array (parse-integer (map 'string #'code-char header) :radix 16)
+                                            :element-type '(unsigned-byte 8))))
+                      (read-sequence body stream)
+                      (let ((text (sb-ext:octets-to-string body :external-format :utf-8)))
+                        (when (uiop:string-prefix-p "(:return" text)
+                          (return text))))))
+      (sb-bsd-sockets:socket-close socket))))
+
+(defun check-slynk (binary root)
+  "Check that BINARY with --state-dir writes a Slynk port file and that Slynk evaluates in the
+same image as the NDJSON protocol."
+  (let* ((state (namestring (ensure-directories-exist (merge-pathnames "state/" root))))
+         (proc (start-worker binary root "--state-dir" state)))
+    (unwind-protect
+         (progn
+           (assert (string= "ready" (gethash "type" (read-json proc))))
+           (let ((port (parse-integer (uiop:read-file-string (merge-pathnames "slynk-port" state)))))
+             (assert (gethash "ok" (eval-code proc 1 "(defparameter *probe* 41)")))
+             (assert (search "(:ok \"42 " (slynk-eval port "(1+ cl-ag-user::*probe*)")))
+             (assert (search ":ok" (slynk-eval port "(defparameter cl-ag-user::*from-sly* 7)")))
+             (assert (equal '("7") (gethash "values" (eval-code proc 2 "*from-sly*")))))
+           (assert (equal '("T") (gethash "values"
+                                          (eval-code proc 3 "(every (lambda (m) (member m *modules* :test #'string=)) '(\"SLYNK/ARGLISTS\" \"SLYNK/FANCY-INSPECTOR\" \"SLYNK/PACKAGE-FU\" \"SLYNK/MREPL\" \"SLYNK/TRACE-DIALOG\" \"SLYNK/STICKERS\" \"SLYNK/INDENTATION\"))"))))
+           (send-json proc '(("id" . 4) ("op" . "quit")))
+           (assert (string= "bye" (gethash "type" (read-json proc)))))
+      (ignore-errors (uiop:terminate-process proc)))))
+
 (let* ((argv (uiop:command-line-arguments))
        (binary (or (first (last argv))
                    (error "Usage: ciel --no-userinit tests/cl-ag-worker.lisp /path/to/cl-ag"))))
   (with-scratch-directory (root)
     (run-tests binary root))
-  (format t "PASS: cl-ag --worker protocol, helper, protected-path, interrupt, truncation, usage, and structured-tool regression checks.~%"))
+  (with-scratch-directory (root)
+    (check-slynk binary root))
+  (format t "PASS: cl-ag --worker protocol, helper, protected-path, interrupt, truncation, usage, structured-tool, and Slynk regression checks.~%"))
