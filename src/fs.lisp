@@ -5,17 +5,11 @@
 (define-condition fs-error (simple-error) ()
   (:documentation "Base condition for pure-SBCL file and tool errors."))
 
-(define-condition subprocess-forbidden (fs-error) ()
-  (:documentation "Signaled when code attempts to spawn an external process."))
-
 (define-condition protected-path-error (fs-error) ()
   (:documentation "Signaled when code attempts to access a protected path."))
 
 (define-condition read-only-mode-error (fs-error) ()
   (:documentation "Signaled when code attempts a filesystem mutation in plan mode."))
-
-(define-condition network-forbidden-error (fs-error) ()
-  (:documentation "Signaled when code attempts a socket connection outside approved hosts."))
 
 (define-condition eval-interrupted (fs-error) ()
   (:documentation "Signaled when an evaluation is cancelled or exceeds its timeout."))

@@ -83,7 +83,7 @@
   (format t "Usage: cl-ag [--acp | --worker | --self-test | -p PROMPT] [OPTIONS]~%~
 Options:~%~
   --acp                  Run native ACP JSON-RPC 2.0 server over stdio (for agent-shell)~%~
-  --worker               Run isolated, subprocess-disabled SBCL evaluator worker~%~
+  --worker               Run the SBCL evaluator worker (normally inside its Guix container)~%~
   --self-test            Run offline self-test suite and exit~%~
   -p, --prompt TEXT      Run one prompt non-interactively and print the answer~%~
   --model ID             Select model (default: ~a)~%~
@@ -167,9 +167,7 @@ when MODE names it; signal CL-AG-ERROR for unknown modes."
   (setf *default-session-mode* mode))
 
 (defun main ()
-  "Main executable entrypoint for cl-ag, handling --contain before any extra initialization."
-  (when (member "--contain" (rest sb-ext:*posix-argv*) :test #'string=)
-    (cl-ag-contain:main))
+  "Main executable entrypoint for cl-ag."
   (setf *default-reasoning-effort* (or (uiop:getenvp "CL_AG_REASONING_EFFORT") "medium")
         *default-model* (or (uiop:getenvp "CL_AG_MODEL")
                             (and *gateway-name* *default-model*)

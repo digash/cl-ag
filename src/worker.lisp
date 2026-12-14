@@ -33,9 +33,6 @@
 (defvar *repl-plus2* nil "Persistent ++ REPL form.")
 (defvar *repl-plus3* nil "Persistent +++ REPL form.")
 
-(defvar *guards-installed-p* nil
-  "True once subprocess, open, and socket guards have been installed.")
-
 (defun send-frame (object)
   "Write OBJECT as a single NDJSON line to *RESPONSE-STREAM*."
   (bt:with-lock-held (*response-lock*)
@@ -97,130 +94,6 @@ streams incremental chunks to the controller."))
   "Flush pending streamed chunk."
   (flush-chunk stream))
 
-(defun disable-subprocesses ()
-  "Block SBCL and UIOP subprocess primitives so no external binary can be spawned."
-  (flet ((forbid (name)
-           (lambda (&rest args)
-             (declare (ignore args))
-             (error 'subprocess-forbidden
-                    :format-control "External subprocesses are disabled (~a); use pure SBCL and POSIX."
-                    :format-arguments (list name)))))
-    (sb-ext:without-package-locks
-      (setf (fdefinition 'sb-ext:run-program) (forbid "sb-ext:run-program")
-            (fdefinition 'uiop:run-program) (forbid "uiop:run-program")
-            (fdefinition 'uiop:launch-program) (forbid "uiop:launch-program")
-            (fdefinition 'posix:fork) (forbid "sb-posix:fork")))))
-
-(defun guard-open ()
-  "Wrap CL:OPEN, CL/UIOP delete/rename, and low-level POSIX file primitives to enforce protected paths and plan mode."
-  (let ((orig-open (fdefinition 'cl:open))
-        (orig-delete (fdefinition 'cl:delete-file))
-        (orig-rename (fdefinition 'cl:rename-file))
-        (orig-uiop-del (fdefinition 'uiop:delete-file-if-exists))
-        (orig-uiop-tree (fdefinition 'uiop:delete-directory-tree))
-        (orig-posix-open (fdefinition 'posix:open))
-        (orig-posix-unlink (fdefinition 'posix:unlink))
-        (orig-posix-rmdir (fdefinition 'posix:rmdir))
-        (orig-posix-rename (fdefinition 'posix:rename))
-        (orig-posix-symlink (fdefinition 'posix:symlink))
-        (orig-posix-link (fdefinition 'posix:link)))
-    (sb-ext:without-package-locks
-      (setf (fdefinition 'cl:open)
-            (lambda (filespec &rest args &key (direction :input) &allow-other-keys)
-              (unless cl-ag-fs::*bypass-guards*
-                (if (member direction '(:output :io))
-                    (check-writable filespec)
-                    (check-path filespec)))
-              (apply orig-open filespec args))
-            (fdefinition 'cl:delete-file)
-            (lambda (filespec)
-              (unless cl-ag-fs::*bypass-guards*
-                (check-writable filespec))
-              (funcall orig-delete filespec))
-            (fdefinition 'cl:rename-file)
-            (lambda (filespec new-name)
-              (unless cl-ag-fs::*bypass-guards*
-                (check-writable filespec)
-                (check-writable new-name))
-              (funcall orig-rename filespec new-name))
-            (fdefinition 'uiop:delete-file-if-exists)
-            (lambda (pathspec)
-              (unless cl-ag-fs::*bypass-guards*
-                (check-writable pathspec))
-              (funcall orig-uiop-del pathspec))
-            (fdefinition 'uiop:delete-directory-tree)
-            (lambda (directory &rest args)
-              (unless cl-ag-fs::*bypass-guards*
-                (check-writable directory))
-              (apply orig-uiop-tree directory args))
-            (fdefinition 'posix:open)
-            (lambda (pathname flags &optional (mode #o666))
-              (unless cl-ag-fs::*bypass-guards*
-                (if (plusp (logand flags (logior posix:o-wronly posix:o-rdwr posix:o-creat posix:o-trunc posix:o-append)))
-                    (check-writable pathname)
-                    (check-path pathname)))
-              (funcall orig-posix-open pathname flags mode))
-            (fdefinition 'posix:unlink)
-            (lambda (pathname)
-              (unless cl-ag-fs::*bypass-guards*
-                (check-writable pathname))
-              (funcall orig-posix-unlink pathname))
-            (fdefinition 'posix:rmdir)
-            (lambda (pathname)
-              (unless cl-ag-fs::*bypass-guards*
-                (check-writable pathname))
-              (funcall orig-posix-rmdir pathname))
-            (fdefinition 'posix:rename)
-            (lambda (old new)
-              (unless cl-ag-fs::*bypass-guards*
-                (check-writable old)
-                (check-writable new))
-              (funcall orig-posix-rename old new))
-            (fdefinition 'posix:symlink)
-            (lambda (target linkpath)
-              (unless cl-ag-fs::*bypass-guards*
-                (check-path target)
-                (check-writable linkpath))
-              (funcall orig-posix-symlink target linkpath))
-            (fdefinition 'posix:link)
-            (lambda (old new)
-              (unless cl-ag-fs::*bypass-guards*
-                (check-path old)
-                (check-writable new))
-              (funcall orig-posix-link old new))))))
-
-(defun loopback-address-p (address)
-  "Return true when socket ADDRESS (IPv4 or IPv6 octet vector) is loopback."
-  (and (typep address 'sequence)
-       (or (and (= (length address) 4) (= (elt address 0) 127))
-           (and (= (length address) 16)
-                (loop for i below 15 always (zerop (elt address i)))
-                (= (elt address 15) 1)))))
-
-(defun guard-sockets ()
-  "Wrap SOCKETS:SOCKET-CONNECT directly to block outbound INET/INET6 connections except loopback."
-  (let ((orig-connect (fdefinition 'sockets:socket-connect)))
-    (sb-ext:without-package-locks
-      (setf (fdefinition 'sockets:socket-connect)
-            (lambda (socket &rest address)
-              (when (and (not cl-ag-fs::*bypass-guards*)
-                         (or (typep socket 'sockets:inet-socket)
-                             (typep socket 'sockets:inet6-socket))
-                         (not (loopback-address-p (first address))))
-                (error 'network-forbidden-error
-                       :format-control "Outbound network socket to ~a blocked by Data Handling policy."
-                       :format-arguments (list (first address))))
-              (apply orig-connect socket address))))))
-
-(defun install-runtime-guards ()
-  "Install subprocess, CL:OPEN, and socket guards idempotently."
-  (unless *guards-installed-p*
-    (load-policy)
-    (disable-subprocesses)
-    (guard-open)
-    (guard-sockets)
-    (setf *guards-installed-p* t)))
-
 (defun image-plist-p (value)
   "Return true when VALUE is a tagged image result plist from READ-IMAGE."
   (and (consp value) (eq (first value) :image)
@@ -249,8 +122,7 @@ streams incremental chunks to the controller."))
 
 (defun spill-full-output (id text)
   "Write full TEXT to an exclusively created private log in TMPDIR (or /tmp) and return its path."
-  (let* ((cl-ag-fs::*bypass-guards* t)
-         (tmp-dir (string-right-trim "/" (or (posix:getenv "TMPDIR") "/tmp"))))
+  (let ((tmp-dir (string-right-trim "/" (or (posix:getenv "TMPDIR") "/tmp"))))
     (multiple-value-bind (fd path)
         (posix:mkstemp (format nil "~a/cl-ag-lisp-~d-~a-XXXXXX" tmp-dir (posix:getpid) id))
       (let ((stream nil))
@@ -514,16 +386,11 @@ streams incremental chunks to the controller."))
                   :name "cl-ag-worker-eval")))))
       ((string= op "interrupt")
        (interrupt-active-eval))
-      ((string= op "set-mode")
-       (setf *read-only-p* (eq (gethash "readOnly" req) t))
-       (send-frame (make-json-object "type" "mode" "id" id
-                                     "readOnly" (if *read-only-p* t nil))))
       ((string= op "state")
        (send-frame (make-json-object "type" "state" "id" id
                                      "pid" (posix:getpid)
                                      "package" (package-name (or *repl-package* (find-package '#:cl-ag-user)))
                                      "cwd" (cwd)
-                                     "readOnly" (if *read-only-p* t nil)
                                      "dynamicUsageBytes" (sb-kernel:dynamic-usage))))
       ((string= op "quit")
        (send-frame (make-json-object "type" "bye" "id" id))
@@ -533,12 +400,7 @@ streams incremental chunks to the controller."))
                                      "error" (format nil "Unknown op: ~a" op)))))))
 
 (defun run-self-test ()
-  "Verify zero-toolchain boot, subprocess blocking, policy guards, and core helpers."
-  (install-runtime-guards)
-  (assert (handler-case (progn (sb-ext:run-program "true" nil) nil)
-            (subprocess-forbidden () t)))
-  (assert (handler-case (progn (uiop:run-program '("true")) nil)
-            (subprocess-forbidden () t)))
+  "Verify zero-toolchain boot, protected paths, and core helpers."
   (assert (handler-case (progn (read-file "~/.ssh/id_rsa") nil)
             (protected-path-error () t)))
   (assert (equal 3 (gethash "a" (json:parse "{\"a\":3}"))))
@@ -556,7 +418,10 @@ streams incremental chunks to the controller."))
          (start-cwd (when (and cwd-tail (second cwd-tail)) (second cwd-tail))))
     (when self-test-p
       (run-self-test))
-    (install-runtime-guards)
+    (load-policy)
+    ;; The saved image keeps the build's ASDF cache location; recompute it from XDG_CACHE_HOME.
+    (uiop:call-image-restore-hook)
+    (asdf:clear-output-translations)
     (when (and start-cwd (plusp (length start-cwd)))
       (ignore-errors (cd start-cwd)))
     (setf *repl-package* (find-package '#:cl-ag-user)

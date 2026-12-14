@@ -534,8 +534,7 @@ ACP-ACTIVE-TURNS atomically under ACP-STATE-LOCK so later steering gets promptRe
         (or (session-worker-client session)
             (setf (session-worker-client session)
                   (make-instance 'worker-client
-                                 :cwd (session-cwd session)
-                                 :read-only-p (string= (session-mode session) "plan")))))))
+                                 :cwd (session-cwd session)))))))
 
 (defun acp-resolve-session-for-restore (server sid cwd)
   "Find validated SID in SERVER's memory or load it from disk, registering it in SERVER."
@@ -549,9 +548,6 @@ ACP-ACTIVE-TURNS atomically under ACP-STATE-LOCK so later steering gets promptRe
         (bt:with-lock-held ((acp-state-lock server))
           (remhash (session-id session) (acp-deleted-sessions server))
           (setf (gethash (session-id session) (acp-sessions server)) session))
-        (when (session-worker-client session)
-          (worker-set-read-only (session-worker-client session)
-                                (string= (session-mode session) "plan")))
         session))))
 
 (defun acp-extract-prompt (blocks)
@@ -643,8 +639,6 @@ Returns :ALLOW-ALWAYS, :ALLOW-ONCE, or NIL."
   "Validate MODE against the modes this process can run, then update SESSION's mode, synchronize its worker, and optionally persist."
   (require-session-mode mode)
   (setf (session-mode session) mode)
-  (when (session-worker-client session)
-    (worker-set-read-only (session-worker-client session) (string= mode "plan")))
   (when (and persist (session-messages session))
     (ignore-errors (session-save session)))
   mode)

@@ -54,7 +54,6 @@
                #:trivial-gray-streams)
   :pathname "src"
   :components ((:file "package")
-               (:file "contain")
                (:file "fs")
                (:file "worker")
                (:file "http")
