@@ -100,6 +100,7 @@
                   sbcl-repl-utilities
                   sbcl-salza2
                   sbcl-serapeum
+                  sbcl-slynk
                   sbcl-sxql
                   sbcl-trivia
                   sbcl-trivial-do
