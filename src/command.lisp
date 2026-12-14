@@ -30,8 +30,14 @@
         (not (null (re:scan *scrubbed-env-name-scanner* name))))))
 
 (defun scrubbed-child-environment ()
-  "Return the POSIX environment list with agent gateway and secret credentials removed."
-  (remove-if #'secret-env-entry-p (sb-ext:posix-environ)))
+  "Return the POSIX environment list with agent gateway and secret credentials, and the MCP
+servers' token variables, removed."
+  (let ((tokens (mcp-token-variables)))
+    (remove-if (lambda (entry)
+                 (or (secret-env-entry-p entry)
+                     (member (subseq entry 0 (or (position #\= entry) (length entry)))
+                             tokens :test #'string=)))
+               (sb-ext:posix-environ))))
 
 (defun drain-stream-chunk (stream)
   "Read all currently available characters from STREAM without blocking and return a string."
