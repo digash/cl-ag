@@ -13,9 +13,15 @@
    (steering-queues :initform (make-hash-table :test #'equal) :reader acp-steering-queues)
    (cancel-flags :initform (make-hash-table :test #'equal) :reader acp-cancel-flags)
    (llm-factory :initarg :llm-factory :initform nil :reader acp-llm-factory)
-   (approver :initarg :approver :initform nil :reader acp-approver)
    (synchronous-p :initarg :synchronous-p :initform nil :reader acp-synchronous-p))
-  (:documentation "Native SBCL Agent Client Protocol (ACP) JSON-RPC 2.0 server over stdio."))
+  (:documentation "Native SBCL Agent Client Protocol (ACP) JSON-RPC 2.0 server for one client,
+over stdio or a controller socket connection."))
+
+(defvar *acp-servers* nil
+  "ACP servers this controller is running, one per connected client.")
+
+(defvar *acp-servers-lock* (bt:make-lock "cl-ag-acp-servers")
+  "Guards *ACP-SERVERS*.")
 
 (defun acp-write-frame (server object)
   "Write one JSON-RPC 2.0 NDJSON line OBJECT to SERVER's output stream."
@@ -493,15 +499,6 @@ ACP-ACTIVE-TURNS atomically under ACP-STATE-LOCK so later steering gets promptRe
           (setf (gethash "nextCursor" result) (format nil "~d" end)))
         result))))
 
-(defun ensure-session-worker (session)
-  "Return SESSION's isolated WORKER-CLIENT, creating one lazily under *WORKER-INIT-LOCK*."
-  (or (session-worker-client session)
-      (bt:with-lock-held (*worker-init-lock*)
-        (or (session-worker-client session)
-            (setf (session-worker-client session)
-                  (make-instance 'worker-client
-                                 :cwd (session-cwd session)))))))
-
 (defun acp-resolve-session-for-restore (server sid cwd)
   "Find validated SID in SERVER's memory or load it from disk, registering it in SERVER."
   (when (valid-session-id-p sid)
@@ -538,14 +535,17 @@ ACP-ACTIVE-TURNS atomically under ACP-STATE-LOCK so later steering gets promptRe
             (nreverse images))))
 
 (defun acp-set-mode (server mode)
-  "Set the controller's shared permission MODE and announce it to every session SERVER serves."
+  "Set the controller's shared permission MODE and announce it to every session of every client
+the controller serves, SERVER's included."
   (set-permission-mode mode)
-  (dolist (session (bt:with-lock-held ((acp-state-lock server))
-                     (loop for session being the hash-values of (acp-sessions server)
-                           collect session)))
-    (acp-send-update server (session-id session)
-                     (json-object "sessionUpdate" "current_mode_update" "currentModeId" mode))
-    (acp-send-config-options-update server session))
+  (dolist (each (adjoin server (bt:with-lock-held (*acp-servers-lock*) (copy-list *acp-servers*))))
+    (dolist (session (bt:with-lock-held ((acp-state-lock each))
+                       (loop for session being the hash-values of (acp-sessions each)
+                             collect session)))
+      (ignore-errors
+        (acp-send-update each (session-id session)
+                         (json-object "sessionUpdate" "current_mode_update" "currentModeId" mode))
+        (acp-send-config-options-update each session))))
   mode)
 
 (defun acp-apply-session-model (session model &key (persist t))
@@ -677,9 +677,10 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
        t)
       ((string= trimmed "/reset")
        (setf (session-messages session) nil
-             (session-last-input-tokens session) 0)
-       (when (session-worker-client session)
-         (worker-close (session-worker-client session)))
+             (session-last-input-tokens session) 0
+             (session-image-context session) nil)
+       (when *worker-client*
+         (worker-close *worker-client*))
        (acp-send-usage-update server session)
        (acp-send-update server (session-id session)
                         (json-object "sessionUpdate" "agent_message_chunk"
@@ -712,8 +713,6 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
                      (acp-send-result server req-id (json-object "stopReason" "end_turn"))
                      (setf replied-p t))
                    (let* ((*cancel-flag* cancel-flag)
-                          (*worker-client* (ensure-session-worker session))
-                          (*approver* (or (acp-approver server) *approver*))
                           (llm (acp-make-session-llm server session))
                           (*llm-backend* llm)
                           (expanded-prompt (expand-skill-prompt prompt-text (session-cwd session)))
@@ -983,19 +982,15 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
              (acp-send-error server id -32602 (format nil "Unknown sessionId: ~a" sid)))))
       ((equal method "session/delete")
        (let* ((sid (gethash "sessionId" params))
-              (removed-session nil)
               (removed-mem nil)
               (removed-disk nil))
          (if (not (valid-session-id-p sid))
              (acp-send-error server id -32602 (format nil "Invalid sessionId: ~a" sid))
              (progn
                (bt:with-lock-held ((acp-state-lock server))
-                 (setf removed-session (gethash sid (acp-sessions server))
-                       (gethash sid (acp-deleted-sessions server)) t
+                 (setf (gethash sid (acp-deleted-sessions server)) t
                        removed-mem (remhash sid (acp-sessions server))))
                (acp-cancel-session server sid)
-               (when (and removed-session (session-worker-client removed-session))
-                 (ignore-errors (worker-close (session-worker-client removed-session))))
                (setf removed-disk (session-delete sid))
                (if (or removed-mem removed-disk)
                    (acp-send-result server id (json-object))
@@ -1118,14 +1113,16 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
        (acp-send-error server id -32601 (format nil "Method not found: ~a" method))))))
 
 (defun run-acp-server (&key (input *standard-input*) (output *standard-output*)
-                            llm-factory approver synchronous-p)
-  "Run the ACP JSON-RPC 2.0 server loop reading lines from INPUT and writing to OUTPUT."
+                            llm-factory synchronous-p)
+  "Run the ACP JSON-RPC 2.0 server loop for one client, reading lines from INPUT and writing to
+OUTPUT, until INPUT ends. The project's image stays up."
   (let ((server (make-instance 'acp-server
                                :input input
                                :output output
                                :llm-factory llm-factory
-                               :approver approver
                                :synchronous-p synchronous-p)))
+    (bt:with-lock-held (*acp-servers-lock*)
+      (push server *acp-servers*))
     (unwind-protect
          (loop for line = (read-line input nil :eof)
                until (eq line :eof)
@@ -1141,14 +1138,127 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
                                 (let ((req-id (gethash "id" parsed)))
                                   (acp-send-error server req-id -32603 (princ-to-string condition)))))
                             (acp-send-error server nil -32600 "JSON-RPC message must be an object.")))))
-      (let ((workers nil))
-        (bt:with-lock-held ((acp-state-lock server))
-          (maphash (lambda (sid sess)
-                     (declare (ignore sid))
-                     (when (session-worker-client sess)
-                       (push (session-worker-client sess) workers)))
-                   (acp-sessions server)))
-        (dolist (w workers)
-          (ignore-errors (worker-close w))))
-      (when *worker-client*
-        (ignore-errors (worker-close *worker-client*))))))
+      (bt:with-lock-held (*acp-servers-lock*)
+        (setf *acp-servers* (remove server *acp-servers*))))))
+
+(defvar *controller-lock-fd* nil
+  "File descriptor holding this process's lock on its project's controller.lock.")
+
+(defun controller-socket-path (state-dir)
+  "Return the controller's Unix socket path in project STATE-DIR."
+  (format nil "~a/controller.sock" state-dir))
+
+(defun take-controller-lock (state-dir)
+  "Take the exclusive lock on STATE-DIR's controller.lock for the life of this process and return
+true, or return NIL when another process holds it."
+  (let ((fd (posix:open (format nil "~a/controller.lock" state-dir)
+                        (logior posix:o-rdwr posix:o-creat) #o600)))
+    (handler-case
+        (progn
+          (posix:fcntl fd posix:f-setlk
+                       (make-instance 'posix:flock :type posix:f-wrlck :whence posix:seek-set
+                                                   :start 0 :len 0))
+          (setf *controller-lock-fd* fd))
+      (posix:syscall-error ()
+        (posix:close fd)
+        nil))))
+
+(defun socket-stream (socket)
+  "Return a bidirectional UTF-8 character stream over SOCKET."
+  (sb-bsd-sockets:socket-make-stream socket :input t :output t :buffering :full
+                                            :element-type 'character
+                                            :external-format '(:utf-8 :replacement #\?)))
+
+(defun serve-controller-client (socket llm-factory)
+  "Serve one relayed ACP client over SOCKET until it disconnects, then close SOCKET."
+  (let ((stream (socket-stream socket)))
+    (unwind-protect
+         (run-acp-server :input stream :output stream :llm-factory llm-factory)
+      (ignore-errors (close stream))
+      (ignore-errors (sb-bsd-sockets:socket-close socket)))))
+
+(defun start-controller (cwd &key llm-factory worker)
+  "Become the controller of the project at CWD: take its lock, make WORKER (by default a new
+WORKER-CLIENT) the project's image and start it, and serve each connection to the project's
+controller socket as one ACP client in its own thread. Returns the accepting thread, or NIL when
+another controller holds the project."
+  (let* ((project (fs:realpath-resolve cwd))
+         (state (worker-state-directory project))
+         (worker (or worker (make-instance 'worker-client :cwd project))))
+    (when (take-controller-lock state)
+      (setf *worker-client* worker)
+      (bt:make-thread (lambda ()
+                        (handler-case (worker-start worker)
+                          (error (condition)
+                            (format *error-output* "~a~%" condition)
+                            (finish-output *error-output*))))
+                      :name "cl-ag-image-start")
+      (let ((path (controller-socket-path state))
+            (listener (make-instance 'sb-bsd-sockets:local-socket :type :stream)))
+        (when (probe-file path)
+          (delete-file path))
+        (sb-bsd-sockets:socket-bind listener path)
+        (sb-bsd-sockets:socket-listen listener 16)
+        (bt:make-thread
+         (lambda ()
+           (loop for socket = (sb-bsd-sockets:socket-accept listener)
+                 do (let ((socket socket))
+                      (bt:make-thread (lambda () (serve-controller-client socket llm-factory))
+                                      :name "cl-ag-acp-client"))))
+         :name "cl-ag-controller")))))
+
+(defun connect-controller (state-dir)
+  "Return a socket connected to the controller of STATE-DIR's project, or NIL when none answers."
+  (let ((socket (make-instance 'sb-bsd-sockets:local-socket :type :stream)))
+    (handler-case
+        (progn (sb-bsd-sockets:socket-connect socket (controller-socket-path state-dir))
+               socket)
+      (sb-bsd-sockets:socket-error ()
+        (sb-bsd-sockets:socket-close socket)
+        nil))))
+
+(defun launch-controller (cwd state-dir)
+  "Start `cl-ag --controller --cwd CWD` detached from this process, logging to STATE-DIR's
+controller.log."
+  (sb-ext:run-program sb-ext:*runtime-pathname* (list "--controller" "--cwd" cwd)
+                      :wait nil
+                      :directory (uiop:ensure-directory-pathname cwd)
+                      :input nil
+                      :output (format nil "~a/controller.log" state-dir)
+                      :if-output-exists :append
+                      :error :output))
+
+(defun copy-lines (from to)
+  "Copy lines from stream FROM to stream TO, flushing each, until FROM ends or either fails."
+  (ignore-errors
+    (loop for line = (read-line from nil)
+          while line
+          do (write-line line to)
+             (finish-output to))))
+
+(defun run-relay (cwd &key (input *standard-input*) (output *standard-output*))
+  "Relay ACP lines between INPUT and OUTPUT and the controller of the project at CWD, first
+starting the controller when none answers. Returns when either side closes; the controller and
+its image stay up."
+  (let* ((project (fs:realpath-resolve cwd))
+         (state (worker-state-directory project))
+         (socket (or (connect-controller state)
+                     (progn
+                       (launch-controller project state)
+                       (loop repeat 600
+                             do (sleep 0.1)
+                                (let ((socket (connect-controller state)))
+                                  (when socket (return socket)))))
+                     (error 'cl-ag-error
+                            :format-control "The controller for ~a did not start; see ~a/controller.log."
+                            :format-arguments (list project state))))
+         (stream (socket-stream socket)))
+    (unwind-protect
+         (progn
+           (bt:make-thread (lambda ()
+                             (copy-lines input stream)
+                             (ignore-errors (sb-bsd-sockets:socket-shutdown socket :direction :output)))
+                           :name "cl-ag-relay-input")
+           (copy-lines stream output))
+      (ignore-errors (close stream))
+      (ignore-errors (sb-bsd-sockets:socket-close socket)))))

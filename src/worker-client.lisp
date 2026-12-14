@@ -20,13 +20,17 @@
 
 (defclass worker-client ()
   ((cwd :initarg :cwd :initform nil :accessor worker-cwd)
-   (eval-fn :initarg :eval-fn :initform nil :reader worker-eval-fn)
+   (request-fn :initarg :request-fn :initform nil :reader worker-request-fn)
    (process :initform nil :accessor worker-process)
    (mask-dir :initform nil :accessor worker-mask-dir)
-   (next-id :initform 1 :accessor worker-next-id)
+   (next-id :initform 0 :accessor worker-next-id)
+   (pending :initform (make-hash-table) :reader worker-pending)
    (lock :initform (bt:make-lock "cl-ag-worker") :reader worker-lock))
-  (:documentation "Manages one secret-free SBCL image running `cl-ag --worker --stdio` under
-`guix shell --container --network --nesting`, speaking NDJSON over its standard streams."))
+  (:documentation "Manages the project's one secret-free SBCL image running `cl-ag --worker
+--stdio` under `guix shell --container --network --nesting`, speaking NDJSON over its standard
+streams. Requests from every session run concurrently: a reader thread hands each reply to the
+request with its id and serves the image's calls to the controller. PENDING maps request ids to
+(REPLY . PROCESS). REQUEST-FN, when set, answers each request frame in place of an image."))
 
 (defun ensure-worker-client (&optional cwd)
   "Return the active *WORKER-CLIENT*, initializing one thread-safely if needed."
@@ -251,18 +255,95 @@ Signals CL-AG-ERROR when Guix is unavailable, since the worker has no other sand
                 (worker-kill-process-unlocked client)
                 (error 'cl-ag-error
                        :format-control "Lisp image failed to start (~(~a~)); see ~a."
-                       :format-arguments (list status log)))))))))
+                       :format-arguments (list status log))))
+            (bt:make-thread (lambda () (worker-read-loop client new-proc))
+                            :name "cl-ag-worker-reader"))))))
   (worker-process client))
 
+(defun worker-start (client)
+  "Start CLIENT's image now unless it is running or REQUEST-FN stands in for it."
+  (unless (worker-request-fn client)
+    (bt:with-lock-held ((worker-lock client))
+      (ensure-worker-started client))))
+
+(defun worker-read-loop (client proc)
+  "Read frames from image PROC until it exits, handing each reply to the request waiting for its
+id and serving each call from the image in its own thread. When PROC exits, the requests still
+waiting on it fail."
+  (unwind-protect
+       (loop for line = (ignore-errors (read-line (sb-ext:process-output proc) nil))
+             while line
+             do (let ((frame (ignore-errors (json:parse line))))
+                  (when (hash-table-p frame)
+                    (cond ((equal (gethash "type" frame) "call")
+                           (bt:make-thread
+                            (lambda ()
+                              (ignore-errors
+                                (worker-write client (image-call-reply frame (worker-cwd client)))))
+                            :name "cl-ag-image-call"))
+                          ((not (equal (gethash "type" frame) "chunk"))
+                           (bt:with-lock-held ((worker-lock client))
+                             (let ((box (gethash (gethash "id" frame) (worker-pending client))))
+                               (when box
+                                 (setf (car box) frame)))))))))
+    (bt:with-lock-held ((worker-lock client))
+      (loop for id being the hash-keys of (worker-pending client) using (hash-value box)
+            when (eq (cdr box) proc)
+              do (remhash id (worker-pending client))))))
+
+(defun worker-write (client object)
+  "Write OBJECT as one NDJSON line to CLIENT's image when it is running."
+  (bt:with-lock-held ((worker-lock client))
+    (let ((proc (worker-process client)))
+      (when proc
+        (worker-send-json proc object)))))
+
+(defun worker-forget (client id)
+  "Stop waiting for the reply to request ID."
+  (bt:with-lock-held ((worker-lock client))
+    (remhash id (worker-pending client))))
+
+(defun worker-await (client id &key deadline check-cancel)
+  "Wait for the reply to request ID. Returns (VALUES FRAME STATUS), STATUS being :OK (the request
+is then forgotten), :TIMEOUT or :CANCELLED; signals CL-AG-ERROR when the image exits first."
+  (loop
+    (let ((box (bt:with-lock-held ((worker-lock client))
+                 (gethash id (worker-pending client)))))
+      (cond ((null box)
+             (error 'cl-ag-error :format-control "Isolated SBCL worker exited unexpectedly."))
+            ((car box)
+             (worker-forget client id)
+             (return (values (car box) :ok)))
+            ((and check-cancel (cancelled-p))
+             (return (values nil :cancelled)))
+            ((and deadline (>= (get-internal-real-time) deadline))
+             (return (values nil :timeout)))
+            (t (sleep 0.01))))))
+
+(defun worker-exchange (client request &key deadline check-cancel)
+  "Send REQUEST, a JSON object, to CLIENT's image, starting it when needed, and wait for the
+reply with the id it is given. Returns (VALUES FRAME STATUS ID) as WORKER-AWAIT does. With
+REQUEST-FN set, that function's result is the reply."
+  (when (worker-request-fn client)
+    (return-from worker-exchange (values (funcall (worker-request-fn client) request) :ok nil)))
+  (let ((id (bt:with-lock-held ((worker-lock client))
+              (let ((proc (ensure-worker-started client))
+                    (id (incf (worker-next-id client))))
+                (setf (gethash "id" request) id
+                      (gethash id (worker-pending client)) (cons nil proc))
+                (worker-send-json proc request)
+                id))))
+    (multiple-value-bind (frame status)
+        (worker-await client id :deadline deadline :check-cancel check-cancel)
+      (values frame status id))))
+
 (defun worker-close (client)
-  "Gracefully shut down the isolated SBCL worker process if running."
+  "Shut down CLIENT's image if running; the next request starts a new one."
   (bt:with-lock-held ((worker-lock client))
     (let ((proc (worker-process client)))
       (when proc
         (when (sb-ext:process-alive-p proc)
-          (ignore-errors
-            (worker-send-json proc (json-object "id" (incf (worker-next-id client))
-                                                "op" "quit")))
+          (ignore-errors (worker-send-json proc (json-object "op" "quit")))
           (sleep 0.05))
         (worker-kill-process-unlocked client))))
   t)
@@ -301,53 +382,114 @@ Signals CL-AG-ERROR when Guix is unavailable, since the worker has no other sand
                                         :data (gethash "data" img))))))
       (values (format nil "~{~a~^~%~}" (nreverse parts)) ok images diff))))
 
-(defun worker-eval (client code &key (timeout 60) reset)
-  "Evaluate Common Lisp CODE in the sandboxed worker with a client-side deadline and cancel check.
-TIMEOUT is capped at *MAX-EVAL-TIMEOUT* seconds. Returns (VALUES TEXT OK-P IMAGES DIFF)."
-  (when (worker-eval-fn client)
-    (return-from worker-eval
-      (funcall (worker-eval-fn client) code :timeout timeout :reset reset)))
+(defun worker-run (client request timeout)
+  "Run eval or tool REQUEST in CLIENT's image and return (VALUES TEXT OK-P IMAGES DIFF). With a
+TIMEOUT the controller waits TIMEOUT plus 2 seconds; then, or on cancellation, it interrupts the
+evaluation and leaves the image running."
+  (multiple-value-bind (frame status id)
+      (worker-exchange client request
+                       :deadline (when timeout
+                                   (+ (get-internal-real-time)
+                                      (round (* (+ (max 0.1 timeout) 2.0)
+                                                internal-time-units-per-second))))
+                       :check-cancel t)
+    (if (eq status :ok)
+        (format-worker-frame frame)
+        (progn
+          (ignore-errors (worker-write client (json-object "op" "interrupt" "target" id)))
+          (multiple-value-bind (grace grace-status)
+              (handler-case
+                  (worker-await client id :deadline (+ (get-internal-real-time)
+                                                       internal-time-units-per-second))
+                (cl-ag-error () (values nil :eof)))
+            (worker-forget client id)
+            (cond ((eq status :cancelled)
+                   (error 'agent-aborted :format-control "Lisp evaluation cancelled."))
+                  ((eq grace-status :ok)
+                   (format-worker-frame grace))
+                  (t
+                   (values (format nil "ERROR: Lisp evaluation exceeded its deadline (~a s) and did not stop when interrupted."
+                                   timeout)
+                           nil nil ""))))))))
+
+(defun worker-eval (client code &key (timeout 60) reset session)
+  "Evaluate Common Lisp CODE in CLIENT's image with *SESSION-ID* bound to SESSION there.
+TIMEOUT is capped at *MAX-EVAL-TIMEOUT* seconds; RESET restarts the image first.
+Returns (VALUES TEXT OK-P IMAGES DIFF)."
   (setf timeout (min timeout *max-eval-timeout*))
   (when reset
     (worker-close client))
-  (bt:with-lock-held ((worker-lock client))
-    (let ((proc (ensure-worker-started client)))
-      (let* ((id (prog1 (worker-next-id client) (incf (worker-next-id client))))
-             (deadline (+ (get-internal-real-time)
-                          (round (* (+ (max 0.1 timeout) 2.0) internal-time-units-per-second)))))
-        (worker-send-json proc (json-object "id" id "op" "eval" "code" code "timeout" timeout))
-        (loop
-          (multiple-value-bind (frame status)
-              (worker-read-json proc :deadline deadline :check-cancel t)
-            (cond
-              ((and (eq status :ok)
-                    (equal (gethash "type" frame) "result")
-                    (eql (gethash "id" frame) id))
-               (return (format-worker-frame frame)))
-              ((eq status :ok) nil)
-              (t
-               (ignore-errors
-                 (worker-send-json proc (json-object "id" (incf (worker-next-id client))
-                                                     "op" "interrupt")))
-               (let ((grace (+ (get-internal-real-time)
-                               (round (* 1.0 internal-time-units-per-second)))))
-                 (loop
-                   (multiple-value-bind (gframe gstatus)
-                       (handler-case (worker-read-json proc :deadline grace)
-                         (error () (values nil :eof)))
-                     (cond
-                       ((and (eq gstatus :ok)
-                             (equal (gethash "type" gframe) "result")
-                             (eql (gethash "id" gframe) id))
-                        (if (eq status :cancelled)
-                            (error 'agent-aborted :format-control "Lisp evaluation cancelled.")
-                            (return-from worker-eval (format-worker-frame gframe))))
-                       ((eq gstatus :ok) nil)
-                       (t
-                        (worker-kill-process-unlocked client)
-                        (if (eq status :cancelled)
-                            (error 'agent-aborted :format-control "Lisp evaluation cancelled.")
-                            (return-from worker-eval
-                              (values (format nil "ERROR: Lisp evaluation exceeded deadline (~a s); worker restarted."
-                                              timeout)
-                                      nil nil ""))))))))))))))))
+  (worker-run client
+              (json-object "op" "eval" "code" code "timeout" timeout "session" session)
+              timeout))
+
+(defun worker-tool (client name arguments)
+  "Run structured file tool NAME with JSON ARGUMENTS through DISPATCH-TOOL in CLIENT's image.
+Returns (VALUES TEXT OK-P IMAGES DIFF)."
+  (worker-run client (json-object "op" "tool" "name" name "arguments" arguments) nil))
+
+(defun worker-context-request (client request)
+  "Exchange context REQUEST with CLIENT's image and return the reply frame; signal AGENT-ABORTED
+when the turn is cancelled first."
+  (multiple-value-bind (frame status id) (worker-exchange client request :check-cancel t)
+    (unless (eq status :ok)
+      (worker-forget client id)
+      (error 'agent-aborted :format-control "Turn cancelled."))
+    frame))
+
+(defun worker-get-context (client session-id)
+  "Return (VALUES CONTEXT PRESENT-P ERROR) for SESSION-ID's context in CLIENT's image. CONTEXT is
+read with *READ-EVAL* off; PRESENT-P is false when the image holds none; ERROR describes a
+context that could not be printed or read back."
+  (let* ((frame (worker-context-request client (json-object "op" "get-context" "session" session-id)))
+         (printed (gethash "context" frame))
+         (error-text (gethash "error" frame)))
+    (cond ((plusp (length error-text)) (values nil t error-text))
+          ((not (stringp printed)) (values nil nil nil))
+          (t (handler-case (values (with-standard-io-syntax
+                                     (let ((*read-eval* nil))
+                                       (read-from-string printed)))
+                                   t nil)
+               (error (condition) (values nil t (princ-to-string condition))))))))
+
+(defun worker-set-context (client session-id context)
+  "Store the list CONTEXT, printed readably, as SESSION-ID's context in CLIENT's image."
+  (worker-context-request client
+                          (json-object "op" "set-context" "session" session-id
+                                       "context" (with-standard-io-syntax
+                                                   (let ((*print-pretty* nil)
+                                                         (*print-readably* t))
+                                                     (prin1-to-string context))))))
+
+(defun image-call-reply (frame cwd)
+  "Run the controller function named by the image's call FRAME and return the reply frame.
+host-exit goes through HOST-EXIT, defaulting to CWD, and mcp-call through AUTHORIZED-MCP-CALL;
+both are judged under the shared permission mode with the global *APPROVER*."
+  (let ((args (gethash "arguments" frame))
+        (name (gethash "name" frame))
+        (reply (json-object "op" "reply" "id" (gethash "id" frame))))
+    (handler-case
+        (setf (gethash "value" reply)
+              (cond
+                ((equal name "host-exit")
+                 (let* ((dir (gethash "cwd" args))
+                        (limit (gethash "timeout" args))
+                        (res (host-exit (coerce (gethash "argv" args) 'list)
+                                        :cwd (if (stringp dir) dir cwd)
+                                        :timeout (if (realp limit) limit 120))))
+                   (json-object "ok" (getf res :ok)
+                                "exitCode" (getf res :exit-code)
+                                "timedOut" (getf res :timed-out)
+                                "output" (getf res :output)
+                                "truncated" (getf res :truncated)
+                                "fullOutputPath" (getf res :full-output-path))))
+                ((equal name "mcp-call")
+                 (authorized-mcp-call (gethash "server" args) (gethash "tool" args)
+                                      (gethash "arguments" args) cwd))
+                (t (error 'cl-ag-error :format-control "Unknown controller function: ~a"
+                                       :format-arguments (list name))))
+              (gethash "ok" reply) t)
+      (error (condition)
+        (setf (gethash "ok" reply) nil
+              (gethash "error" reply) (princ-to-string condition))))
+    reply))
