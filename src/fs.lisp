@@ -5,23 +5,11 @@
 (define-condition fs-error (simple-error) ()
   (:documentation "Base condition for pure-SBCL file and tool errors."))
 
-(define-condition subprocess-forbidden (fs-error) ()
-  (:documentation "Signaled when code attempts to spawn an external process."))
-
 (define-condition protected-path-error (fs-error) ()
   (:documentation "Signaled when code attempts to access a protected path."))
 
-(define-condition read-only-mode-error (fs-error) ()
-  (:documentation "Signaled when code attempts a filesystem mutation in plan mode."))
-
-(define-condition network-forbidden-error (fs-error) ()
-  (:documentation "Signaled when code attempts a socket connection outside approved hosts."))
-
 (define-condition eval-interrupted (fs-error) ()
   (:documentation "Signaled when an evaluation is cancelled or exceeds its timeout."))
-
-(defvar *read-only-p* nil
-  "When true, filesystem mutation operations signal READ-ONLY-MODE-ERROR.")
 
 (defvar *bypass-guards* nil
   "Dynamic internal escape hatch used solely by the worker for its own temp files.")
@@ -191,15 +179,6 @@
                :format-arguments (list resolved))))
     resolved))
 
-(defun check-writable (path)
-  "Validate PATH for write access, enforcing both protected-path and read-only rules."
-  (let ((resolved (check-path path)))
-    (when (and *read-only-p* (not *bypass-guards*))
-      (error 'read-only-mode-error
-             :format-control "Plan mode is active (read-only); cannot modify ~a."
-             :format-arguments (list resolved)))
-    resolved))
-
 (defun cd (dir)
   "Change the current working directory to DIR and return the new CWD."
   (let ((resolved (check-path dir)))
@@ -265,7 +244,7 @@
 
 (defun mkdir (path &key (parents t) (mode #o755))
   "Create directory PATH (and parents when PARENTS is true) with POSIX MODE."
-  (let ((resolved (check-writable path)))
+  (let ((resolved (check-path path)))
     (when parents (ensure-parent-dirs resolved))
     (handler-case (posix:mkdir resolved mode)
       (posix:syscall-error (e)
@@ -655,7 +634,7 @@ files and exclusive sibling temp-file rename otherwise."
                   (unless (= (posix:syscall-errno condition) posix:enoent)
                     (error condition)))))
          (target (if (and lst (posix:s-islnk (posix:stat-mode lst)))
-                     (check-writable (realpath-resolve resolved))
+                     (check-path (realpath-resolve resolved))
                      resolved))
          (st (handler-case (posix:stat target)
                (posix:syscall-error (condition)
@@ -684,7 +663,7 @@ files and exclusive sibling temp-file rename otherwise."
 
 (defun write-file (path content)
   "Atomically write UTF-8 string CONTENT to PATH, creating parent directories."
-  (let ((resolved (check-writable path)))
+  (let ((resolved (check-path path)))
     (atomic-write-string resolved content)
     (list :written resolved :bytes (length content))))
 
@@ -725,7 +704,7 @@ files and exclusive sibling temp-file rename otherwise."
 (defun edit-file* (path edits)
   "Apply disjoint exact (OLD . NEW) replacements in EDITS to PATH atomically,
 returning a plist with :diff and :path."
-  (let* ((resolved (check-writable path))
+  (let* ((resolved (check-path path))
          (original (uiop:read-file-string resolved))
          (located
            (loop for pair in edits
@@ -761,7 +740,7 @@ OLD must be nonempty and, unless ALL is true, match uniquely."
   (validate-edit-strings old new)
   (if (not all)
       (edit-file* path (list (cons old new)))
-      (let* ((resolved (check-writable path))
+      (let* ((resolved (check-path path))
              (original (uiop:read-file-string resolved))
              (count 0)
              (modified
@@ -782,7 +761,7 @@ OLD must be nonempty and, unless ALL is true, match uniquely."
 (defun cp (src dst)
   "Copy regular file SRC to DST using raw octet blocks."
   (let ((from (check-path src))
-        (to (check-writable dst)))
+        (to (check-path dst)))
     (ensure-parent-dirs to)
     (with-open-file (in from :direction :input :element-type '(unsigned-byte 8))
       (with-open-file (out to :direction :output :if-exists :supersede
@@ -795,15 +774,15 @@ OLD must be nonempty and, unless ALL is true, match uniquely."
 
 (defun mv (src dst)
   "Rename SRC to DST via POSIX rename."
-  (let ((from (check-writable src))
-        (to (check-writable dst)))
+  (let ((from (check-path src))
+        (to (check-path dst)))
     (ensure-parent-dirs to)
     (posix:rename from to)
     to))
 
 (defun rm (path &key recursive)
   "Remove file or directory PATH via POSIX unlink/rmdir (recursively when RECURSIVE is true)."
-  (let* ((resolved (check-writable path))
+  (let* ((resolved (check-path path))
          (st (posix:lstat resolved)))
     (if (posix:s-isdir (posix:stat-mode st))
         (progn

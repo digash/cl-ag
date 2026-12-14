@@ -1450,67 +1450,75 @@ MCP all-server error isolation, and MCP mutating call authorization."
           (cl-ag::authorize-mcp-call "jira" "jira_create_issue" (cl-ag:json-object) :cwd cwd :approver nil)
         (assert allowed)
         (assert (eq :bypass (getf rec :decision))))))
-  (let* ((dir (string-right-trim "/" (namestring root)))
-         (client (make-instance 'cl-ag:worker-client :cwd dir :sandbox :guix)))
+  (let* ((base (cl-ag-fs:realpath-resolve (namestring root)))
+         (project (format nil "~a/project" base))
+         (state (format nil "~a/state" base))
+         (host (format nil "~a/host" base))
+         (env (list (format nil "PATH=~a/bin:~a/link/bin:/gnu/store/abc-x/bin:/run/setuid-programs:~a/node_modules/.bin:~a/absent:~a/.ssh/bin:relative"
+                            host host project host host)
+                    (format nil "GUIX_PROFILE=~a/profile" host)
+                    (format nil "INFOPATH=~a/profile/share/info" host)
+                    (format nil "OPENSSL_CONF=~a/etc/openssl.cnf" host)
+                    (format nil "XDG_RUNTIME_DIR=~a/run" host)
+                    (format nil "SHELL=~a/bin/sh" base))))
+    (dolist (sub '("bin" "real/bin" "profile/share/info" "etc" "run" ".ssh/bin"))
+      (ensure-directories-exist (format nil "~a/~a/" host sub)))
+    (ensure-directories-exist (format nil "~a/node_modules/.bin/" project))
+    (ensure-directories-exist (format nil "~a/.git/hooks/" project))
+    (sb-posix:symlink (format nil "~a/real" host) (format nil "~a/link" host))
+    (dolist (file '("host/etc/openssl.cnf" "project/.git/config" "project/.env"
+                    "project/sub/.env.local" "project/.envrc" "project/node_modules/.env"))
+      (write-text (format nil "~a/~a" base file) ""))
+    (assert (equal (list (cons (format nil "~a/bin" host) (format nil "~a/bin" host))
+                         (cons (format nil "~a/etc" host) (format nil "~a/etc" host))
+                         (cons (format nil "~a/real/bin" host) (format nil "~a/link/bin" host))
+                         (cons (format nil "~a/profile" host) (format nil "~a/profile" host)))
+                   (cl-ag::worker-exposes (list project state) env)))
+    (assert (null (cl-ag::worker-exposes (list base) env)))
     (multiple-value-bind (prog args)
-        (cl-ag::worker-container-command client
-                                         :cwd dir
-                                         :read-only nil
-                                         :spill-dir "/tmp/spill-test"
-                                         :mask-dir "/tmp/mask-test")
-      (assert (string= "guix" prog))
-      (assert (member "--container" args :test #'string=))
-      (assert (member "cl-ag" args :test #'string=))
-      (assert (not (some (lambda (arg) (search "--expression=" arg)) args)))
-      (assert (member "--no-cwd" args :test #'string=))
-      (assert (not (member "--network" args :test #'string=)))
-      (assert (member (format nil "--share=~a=~a" (cl-ag-fs:realpath-resolve dir) (cl-ag-fs:realpath-resolve dir))
-                      args :test #'string=))
-      (assert (member "--share=/tmp/spill-test=/tmp/spill-test" args :test #'string=))
-      (assert (member "--cwd" args :test #'string=)))
-    (multiple-value-bind (prog ro-args)
-        (cl-ag::worker-container-command client
-                                         :cwd dir
-                                         :read-only t
-                                         :spill-dir "/tmp/spill-test"
-                                         :mask-dir "/tmp/mask-test"
-                                         :load-path "/home/u/src/cl-ag/modules")
-      (assert (string= "guix" prog))
-      (assert (member (format nil "--expose=~a=~a" (cl-ag-fs:realpath-resolve dir) (cl-ag-fs:realpath-resolve dir))
-                      ro-args :test #'string=)))
-    (multiple-value-bind (prog home-args)
-        (cl-ag::worker-container-command client
-                                         :cwd (cl-ag-fs:realpath-resolve "~")
-                                         :read-only nil
-                                         :spill-dir "/tmp/spill-test"
-                                         :mask-dir "/tmp/mask-test"
-                                         :load-path "/home/u/src/cl-ag/modules")
-      (assert (string= "guix" prog))
-      (when (probe-file (format nil "~a/.ssh" (cl-ag-fs:realpath-resolve "~")))
-        (assert (member (format nil "--expose=/tmp/mask-test=~a/.ssh" (cl-ag-fs:realpath-resolve "~"))
-                        home-args :test #'string=))))
-    (let* ((resolved-dir (cl-ag-fs:realpath-resolve dir))
-           (rw-spec (cl-ag::worker-contain-spec "/gnu/store/abc-cl-ag/bin/cl-ag"
-                                                '("/gnu/store/abc-cl-ag")
-                                                :cwd dir :read-only nil
-                                                :spill-dir "/tmp/spill-test"
-                                                :mask-dir "/tmp/mask-test"))
-           (ro-spec (cl-ag::worker-contain-spec "/gnu/store/abc-cl-ag/bin/cl-ag"
-                                                '("/gnu/store/abc-cl-ag")
-                                                :cwd dir :read-only t
-                                                :spill-dir "/tmp/spill-test"
-                                                :mask-dir "/tmp/mask-test")))
-      (assert (equal '("/gnu/store/abc-cl-ag") (getf rw-spec :closure)))
-      (assert (member (cons resolved-dir resolved-dir) (getf rw-spec :shares) :test #'equal))
-      (assert (member (cons "/tmp/spill-test" "/tmp/spill-test") (getf rw-spec :shares) :test #'equal))
-      (assert (member "HOME=/home/sandbox" (getf rw-spec :env) :test #'string=))
-      (assert (member "PATH=" (getf rw-spec :env) :test #'string=))
-      (assert (not (member (cons resolved-dir resolved-dir) (getf ro-spec :shares) :test #'equal)))
-      (assert (member (cons resolved-dir resolved-dir) (getf ro-spec :exposes) :test #'equal))
-      (assert (equal "/gnu/store/abc-cl-ag"
-                     (let ((cl-ag-fs::*bypass-guards* t))
-                       (cl-ag::store-item-for-path (first sb-ext:*posix-argv*))
-                       "/gnu/store/abc-cl-ag")))))
+        (cl-ag::worker-container-command project state :mask-dir "/tmp/mask-test"
+                                                       :load-path "/src/modules" :environment env)
+      (let ((share (format nil "--share=~a=~a" project project))
+            (hooks (format nil "--expose=~a/.git/hooks=~a/.git/hooks" project project)))
+        (assert (string= "guix" prog))
+        (assert (equal '("shell" "--container" "--network" "--nesting" "--no-cwd"
+                         "--load-path=/src/modules" "cl-ag" "--preserve=^")
+                       (subseq args 0 8)))
+        (assert (member (format nil "--share=~a=~a" state state) args :test #'string=))
+        (assert (< (position share args :test #'string=) (position hooks args :test #'string=)))
+        (assert (member (format nil "--expose=~a/.git/config=~a/.git/config" project project)
+                        args :test #'string=))
+        (assert (member (format nil "--expose=/tmp/mask-test/file=~a/.env" project) args :test #'string=))
+        (assert (member (format nil "--expose=/tmp/mask-test/file=~a/node_modules/.env" project)
+                        args :test #'string=))
+        (assert (notany (lambda (arg) (or (search ".envrc" arg) (search ".env.local" arg)
+                                          (search "node_modules/.bin" arg)
+                                          (search (format nil "~a/bin" host) arg)))
+                        args))
+        (assert (equal (list "--" "cl-ag" "--worker" "--stdio" "--cwd" project) (last args 6)))))
+    (let ((env (cl-ag::worker-container-environment state)))
+      (assert (member (format nil "TMPDIR=~a/spill" state) env :test #'string=))
+      (assert (member (format nil "XDG_CACHE_HOME=~a/cache" state) env :test #'string=))
+      (assert (= 1 (count-if (lambda (e) (uiop:string-prefix-p "TMPDIR=" e)) env))))
+    (let ((old-state (sb-posix:getenv "XDG_STATE_HOME")))
+      (unwind-protect
+           (progn
+             (sb-posix:setenv "XDG_STATE_HOME" state 1)
+             (let ((dir (cl-ag::worker-state-directory project)))
+               (assert (uiop:string-prefix-p (format nil "~a/cl-ag/projects/project-" state) dir))
+               (assert (equal dir (cl-ag::worker-state-directory project)))
+               (assert (probe-file (format nil "~a/spill/" dir)))
+               (assert (= #o700 (logand #o777 (sb-posix:stat-mode (sb-posix:stat (format nil "~a/cache" dir))))))))
+        (if old-state (sb-posix:setenv "XDG_STATE_HOME" old-state 1) (sb-posix:unsetenv "XDG_STATE_HOME"))))
+    (let ((old-path (sb-posix:getenv "PATH")))
+      (unwind-protect
+           (progn
+             (sb-posix:setenv "PATH" "" 1)
+             (assert (handler-case (progn (cl-ag::ensure-worker-started
+                                           (make-instance 'cl-ag:worker-client :cwd project))
+                                          nil)
+                       (cl-ag:cl-ag-error (e) (search "needs guix" (princ-to-string e))))))
+        (sb-posix:setenv "PATH" old-path 1))))
   (let* ((cached-llm (make-instance 'cl-ag:responses-llm
                                     :model "gpt-6.2-sol"
                                     :prompt-cache-key "sess-cache-test"))

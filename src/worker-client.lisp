@@ -3,34 +3,34 @@
 (in-package #:cl-ag)
 
 (defvar *worker-client* nil
-  "Active WORKER-CLIENT instance managing the isolated, secret-free SBCL evaluator.")
+  "Active WORKER-CLIENT instance managing the sandboxed, secret-free SBCL image.")
 
 (defvar *worker-init-lock* (bt:make-lock "cl-ag-worker-init")
   "Serializes lazy creation of worker clients.")
 
-(defvar *closure-cache* (make-hash-table :test #'equal)
-  "In-memory cache mapping /gnu/store/<item> paths to their Guix store closure lists.")
+(defparameter *max-eval-timeout* 86400
+  "Largest timeout in seconds accepted for one worker evaluation.")
 
-(defvar *closure-cache-lock* (bt:make-lock "cl-ag-closure-cache")
-  "Serializes lookups and disk caching of Guix store closures.")
+(defparameter *guix-daemon-socket* "/var/guix/daemon-socket/socket"
+  "Guix daemon socket that must exist before the worker sandbox can start.")
+
+(defparameter *expose-variable-scanner*
+  (re:create-scanner "(?:PATH|DIRS)$|^GUIX_PROFILE$|_CONF$|_CERT_(?:FILE|DIR)$|_CAINFO$|_CA_BUNDLE$")
+  "Pattern matching names of environment variables whose absolute entries are exposed to the worker.")
+
+(defparameter *never-exposed-paths*
+  '("/run/setuid-programs" "/run/privileged/bin" "~/.cache/common-lisp")
+  "Directories never exposed to the worker: the setuid program directories and the host's ASDF cache.")
 
 (defclass worker-client ()
-  ((binary :initarg :binary :initform nil :reader worker-binary)
-   (cwd :initarg :cwd :initform nil :accessor worker-cwd)
+  ((cwd :initarg :cwd :initform nil :accessor worker-cwd)
    (eval-fn :initarg :eval-fn :initform nil :reader worker-eval-fn)
-   (sandbox :initarg :sandbox :initform :auto :reader worker-sandbox)
    (process :initform nil :accessor worker-process)
-   (launch-dir :initform nil :accessor worker-launch-dir)
-   (spec-file :initform nil :accessor worker-spec-file)
-   (spill-dir :initform nil :accessor worker-spill-dir)
    (mask-dir :initform nil :accessor worker-mask-dir)
-   (containerized-p :initform nil :accessor worker-containerized-p)
    (next-id :initform 1 :accessor worker-next-id)
-   (read-only-p :initarg :read-only-p :initform nil :accessor worker-read-only-p)
    (lock :initform (bt:make-lock "cl-ag-worker") :reader worker-lock))
-  (:documentation "Manages one isolated, secret-free SBCL REPL worker process over --stdio NDJSON,
-sandboxed via `cl-ag --contain` (gushelco-style Linux namespaces over the Guix store closure)
-or `guix shell --container`."))
+  (:documentation "Manages one secret-free SBCL image running `cl-ag --worker --stdio` under
+`guix shell --container --network --nesting`, speaking NDJSON over its standard streams."))
 
 (defun ensure-worker-client (&optional cwd)
   "Return the active *WORKER-CLIENT*, initializing one thread-safely if needed."
@@ -42,7 +42,7 @@ or `guix shell --container`."))
 
 (defun guix-binary-available-p ()
   "Return true when guix is executable on PATH and the Guix daemon socket exists."
-  (and (probe-file "/var/guix/daemon-socket/socket")
+  (and (probe-file *guix-daemon-socket*)
        (let ((path (or (posix:getenv "PATH") "")))
          (some (lambda (dir)
                  (and (plusp (length dir))
@@ -52,107 +52,6 @@ or `guix shell --container`."))
                                (posix:syscall-error () nil))))))
                (uiop:split-string path :separator '(#\:))))))
 
-(defun store-item-for-path (path)
-  "Extract the top-level /gnu/store/<item> directory containing PATH (resolving symlinks), or NIL."
-  (when (and (stringp path) (plusp (length path)) (probe-file path))
-    (let ((real (fs:realpath-resolve path)))
-      (when (uiop:string-prefix-p "/gnu/store/" real)
-        (let* ((rest (subseq real (length "/gnu/store/")))
-               (slash (position #\/ rest)))
-          (concatenate 'string "/gnu/store/" (if slash (subseq rest 0 slash) rest)))))))
-
-(defun closure-cache-file (store-item)
-  "Return the disk cache path ~/.cache/cl-ag/closures/<basename>.sexp for STORE-ITEM, or NIL."
-  (let ((home (posix:getenv "HOME")))
-    (when (and home (plusp (length home)))
-      (let* ((trimmed (string-right-trim "/" store-item))
-             (slash (position #\/ trimmed :from-end t))
-             (base (if slash (subseq trimmed (1+ slash)) trimmed)))
-        (format nil "~a/.cache/cl-ag/closures/~a.sexp" (string-right-trim "/" home) base)))))
-
-(defun read-cached-closure (path)
-  "Read a cached store-closure list from PATH if every listed store item still exists."
-  (when (and path (probe-file path))
-    (handler-case
-        (with-open-file (in path :direction :input :external-format :utf-8)
-          (with-standard-io-syntax
-            (let* ((*read-eval* nil)
-                   (items (read in nil nil)))
-              (when (and (listp items) items (every #'stringp items) (every #'probe-file items))
-                items))))
-      (error () nil))))
-
-(defun write-cached-closure (path items)
-  "Persist store-closure list ITEMS to PATH atomically, ignoring cache write errors."
-  (when path
-    (ignore-errors
-      (let ((cl-ag-fs::*bypass-guards* t))
-        (fs:write-file path
-                       (with-output-to-string (out)
-                         (with-standard-io-syntax
-                           (let ((*print-readably* t) (*print-pretty* nil))
-                             (prin1 items out)
-                             (terpri out)))))))))
-
-(defun resolve-store-closure (store-item)
-  "Return the Guix store closure list for STORE-ITEM via memory cache, disk cache, or `guix gc -R`."
-  (when store-item
-    (bt:with-lock-held (*closure-cache-lock*)
-      (or (gethash store-item *closure-cache*)
-          (let* ((cache-path (closure-cache-file store-item))
-                 (from-disk (read-cached-closure cache-path)))
-            (when from-disk
-              (setf (gethash store-item *closure-cache*) from-disk)
-              (return-from resolve-store-closure from-disk))
-            (when (guix-binary-available-p)
-              (multiple-value-bind (stdout stderr status)
-                  (uiop:run-program (list "guix" "gc" "-R" store-item)
-                                    :output :string :error-output :string
-                                    :force-shell nil :ignore-error-status t)
-                (declare (ignore stderr))
-                (when (zerop status)
-                  (let ((items (remove "" (uiop:split-string stdout :separator '(#\Newline #\Return))
-                                       :test #'string=)))
-                    (when (and items (member store-item items :test #'string=))
-                      (setf (gethash store-item *closure-cache*) items)
-                      (write-cached-closure cache-path items)
-                      items))))))))))
-
-(defun resolve-worker-binary-path (client)
-  "Return the resolved executable path of cl-ag for CLIENT, or NIL."
-  (let* ((explicit (worker-binary client))
-         (self (first sb-ext:*posix-argv*))
-         (from-env (posix:getenv "CL_AG_WORKER_BIN"))
-         (profile (format nil "~a/.guix-home/profile/bin/cl-ag"
-                          (or (posix:getenv "HOME") ""))))
-    (cond
-      ((and explicit (probe-file explicit)) (fs:realpath-resolve explicit))
-      ((and from-env (plusp (length from-env)) (probe-file from-env)) (fs:realpath-resolve from-env))
-      ((and self (search "cl-ag" self) (probe-file self)) (fs:realpath-resolve self))
-      ((probe-file profile) (fs:realpath-resolve profile))
-      (t nil))))
-
-(defun worker-sandbox-mode (client)
-  "Resolve the effective sandbox mode (:CONTAIN, :GUIX, or :OFF) for CLIENT."
-  (let* ((env (string-downcase (string-trim '(#\Space #\Tab)
-                                            (or (posix:getenv "CL_AG_WORKER_SANDBOX") ""))))
-         (requested (cond
-                      ((member env '("off" "0" "false" "none") :test #'string=) :off)
-                      ((member env '("contain" "helper" "sbcl") :test #'string=) :contain)
-                      ((member env '("guix" "shell") :test #'string=) :guix)
-                      (t (worker-sandbox client)))))
-    (ecase requested
-      (:off :off)
-      (:contain :contain)
-      (:guix :guix)
-      (:auto
-       (let* ((bin (resolve-worker-binary-path client))
-              (store-item (and bin (store-item-for-path bin))))
-         (cond
-           ((and store-item (resolve-store-closure store-item)) :contain)
-           ((and (null (worker-binary client)) (guix-binary-available-p)) :guix)
-           (t :off)))))))
-
 (defun path-ancestor-or-equal-p (ancestor target)
   "Return true when normalized POSIX directory ANCESTOR equals or contains TARGET."
   (let ((a (string-right-trim "/" ancestor))
@@ -161,70 +60,107 @@ or `guix shell --container`."))
         (string= a b)
         (uiop:string-prefix-p (concatenate 'string a "/") b))))
 
-(defun worker-contain-spec (binary closure &key cwd read-only spill-dir mask-dir)
-  "Build the readable container spec plist consumed by `cl-ag --contain SPEC-FILE`.
-Mounts CLOSURE read-only, CWD read-only in plan mode or read-write in normal mode,
-SPILL-DIR read-write for private spill logs, and masks credential dirs when CWD contains HOME."
-  (let* ((resolved-cwd (fs:realpath-resolve (or cwd (fs:cwd))))
-         (home (fs:realpath-resolve "~"))
-         (policy-path (posix:getenv "CL_AG_POLICY_PATH"))
-         (shares (append (unless read-only (list (cons resolved-cwd resolved-cwd)))
-                         (when (and spill-dir (plusp (length spill-dir)))
-                           (list (cons spill-dir spill-dir)))))
-         (exposes (append (when read-only (list (cons resolved-cwd resolved-cwd)))
-                          (when (and policy-path (plusp (length policy-path)) (probe-file policy-path))
-                            (list (cons (fs:realpath-resolve policy-path) policy-path)))
-                          (when (and mask-dir (path-ancestor-or-equal-p resolved-cwd home))
-                            (loop for sub in '(".ssh" ".gnupg" ".aws" ".password-store")
-                                  for target = (format nil "~a/~a" (string-right-trim "/" home) sub)
-                                  when (probe-file target)
-                                    collect (cons mask-dir target)))))
-         (env (remove nil
-                      (list "HOME=/home/sandbox"
-                            (format nil "USER=~a" (or (posix:getenv "USER") "sandbox"))
-                            (format nil "LANG=~a" (or (posix:getenv "LANG") "C.UTF-8"))
-                            "LC_ALL=C.UTF-8"
-                            "PATH="
-                            (when spill-dir (format nil "TMPDIR=~a" spill-dir))
-                            (when (and policy-path (plusp (length policy-path)))
-                              (format nil "CL_AG_POLICY_PATH=~a" policy-path))))))
-    (list :closure closure
-          :shares shares
-          :exposes exposes
-          :cwd resolved-cwd
-          :path ""
-          :env env
-          :argv (list binary "--worker" "--stdio" "--cwd" resolved-cwd))))
+(defun worker-state-directory (cwd)
+  "Return the per-project state directory for project CWD, creating it and its spill and cache
+subdirectories with mode 0700. It lives under XDG_STATE_HOME or ~/.local/state."
+  (let* ((project (fs:realpath-resolve cwd))
+         (base (or (uiop:getenvp "XDG_STATE_HOME")
+                   (format nil "~a/.local/state" (or (posix:getenv "HOME") "/tmp"))))
+         (dir (format nil "~a/cl-ag/projects/~a-~a" (string-right-trim "/" base)
+                      (subseq project (1+ (position #\/ project :from-end t)))
+                      (subseq (sha256-hex project) 0 16)))
+         (fs::*bypass-guards* t))
+    (dolist (sub '("" "/spill" "/cache") dir)
+      (fs:mkdir (concatenate 'string dir sub) :mode #o700))))
 
-(defun worker-container-command (client &key cwd read-only spill-dir mask-dir load-path)
-  "Build (VALUES PROGRAM ARGS) launching cl-ag --worker inside a networkless `guix shell --container`.
-Mounts CWD read-only (--expose) in plan mode and read-write (--share) in normal mode,
-shares SPILL-DIR for private spill files, and masks credential directories when CWD contains HOME."
-  (declare (ignore client))
-  (let* ((resolved-cwd (fs:realpath-resolve (or cwd (fs:cwd))))
+(defun expose-directory (item)
+  "Return the normalized directory named by absolute path ITEM (its parent when ITEM is not a
+directory), or NIL when ITEM does not exist."
+  (let* ((lexical (fs:resolve-path item))
+         (mode (handler-case (posix:stat-mode (posix:stat lexical))
+                 (posix:syscall-error () nil))))
+    (cond ((null mode) nil)
+          ((posix:s-isdir mode) lexical)
+          (t (subseq lexical 0 (max 1 (position #\/ lexical :from-end t)))))))
+
+(defun worker-exposes (writable &optional (environment (scrubbed-child-environment)))
+  "Return (SOURCE . TARGET) read-only mounts, sorted by TARGET, for every existing directory
+named by ENVIRONMENT's path variables. SOURCE is the resolved directory and TARGET its path as
+named. Entries in the store, under a protected or never-exposed path, under one of the WRITABLE
+directories, or already visible through another mount are skipped."
+  (let ((never (mapcar #'fs:resolve-path *never-exposed-paths*))
+        (candidates nil)
+        (kept nil))
+    (flet ((under-p (dirs target source)
+             "True when TARGET or SOURCE lies in one of DIRS."
+             (some (lambda (dir)
+                     (or (path-ancestor-or-equal-p dir target)
+                         (path-ancestor-or-equal-p dir source)))
+                   dirs)))
+      (dolist (entry environment)
+        (let ((eq-pos (position #\= entry)))
+          (when (and eq-pos (re:scan *expose-variable-scanner* entry :end eq-pos))
+            (dolist (item (uiop:split-string (subseq entry (1+ eq-pos)) :separator ":"))
+              (let* ((target (and (uiop:string-prefix-p "/" item) (expose-directory item)))
+                     (source (and target (fs:realpath-resolve target))))
+                (unless (or (null target)
+                            (path-ancestor-or-equal-p "/gnu/store" target)
+                            (fs:protected-path-p target)
+                            (under-p writable target source)
+                            (under-p never target source))
+                  (pushnew (cons source target) candidates :test #'equal))))))))
+    (dolist (expose (sort candidates #'string< :key #'cdr) (nreverse kept))
+      (unless (some (lambda (k)
+                      (and (path-ancestor-or-equal-p (cdr k) (cdr expose))
+                           (string= (car expose)
+                                    (concatenate 'string (car k)
+                                                 (subseq (cdr expose) (length (cdr k)))))))
+                    kept)
+        (push expose kept)))))
+
+(defun project-env-files (dir)
+  "Return the files named .env under DIR."
+  (loop for name in (handler-case (fs::dir-entries dir) (posix:syscall-error () nil))
+        for path = (format nil "~a/~a" dir name)
+        for mode = (handler-case (posix:stat-mode (posix:lstat path))
+                     (posix:syscall-error () nil))
+        when (and mode (posix:s-isdir mode))
+          nconc (project-env-files path)
+        when (and mode (posix:s-isreg mode) (string= name ".env"))
+          collect path))
+
+(defun worker-container-command (cwd state-dir &key mask-dir load-path
+                                                    (environment (scrubbed-child-environment)))
+  "Build (VALUES PROGRAM ARGS) launching cl-ag --worker under `guix shell --container --network
+--nesting`. Shares CWD and STATE-DIR writable and preserves ENVIRONMENT, exposing its path
+directories read-only. With MASK-DIR (holding an empty `file`), masks the project's .env files.
+.git/hooks and .git/config are mounted read-only."
+  (let* ((resolved-cwd (fs:realpath-resolve cwd))
          (guix-dir (or load-path (uiop:getenvp "CL_AG_GUIX_LOAD_PATH")))
-         (home (fs:realpath-resolve "~"))
-         (policy-path (posix:getenv "CL_AG_POLICY_PATH"))
-         (mount-flag (if read-only "--expose" "--share")))
-    (values
-     "guix"
-     (append
-      (list "shell" "--container" "--no-cwd")
-      (when guix-dir (list (format nil "--load-path=~a" guix-dir)))
-      (list "cl-ag" "--preserve=LANG" "--preserve=USER" "--preserve=TMPDIR")
-      (when (and policy-path (plusp (length policy-path)) (probe-file policy-path))
-        (let ((real-pol (fs:realpath-resolve policy-path)))
-          (list "--preserve=CL_AG_POLICY_PATH"
-                (format nil "--expose=~a=~a" real-pol policy-path))))
-      (list (format nil "~a=~a=~a" mount-flag resolved-cwd resolved-cwd))
-      (when (and spill-dir (plusp (length spill-dir)))
-        (list (format nil "--share=~a=~a" spill-dir spill-dir)))
-      (when (and mask-dir (path-ancestor-or-equal-p resolved-cwd home))
-        (loop for sub in '(".ssh" ".gnupg" ".aws" ".password-store")
-              for target = (format nil "~a/~a" (string-right-trim "/" home) sub)
-              when (probe-file target)
-                collect (format nil "--expose=~a=~a" mask-dir target)))
-      (list "--" "cl-ag" "--worker" "--stdio" "--cwd" resolved-cwd)))))
+         (policy-path (posix:getenv "CL_AG_POLICY_PATH")))
+    (flet ((expose (source target)
+             "Format a read-only guix shell mount of SOURCE at TARGET."
+             (format nil "--expose=~a=~a" source target)))
+      (values
+       "guix"
+       (append
+        (list "shell" "--container" "--network" "--nesting" "--no-cwd")
+        (when guix-dir (list (format nil "--load-path=~a" guix-dir)))
+        (list "cl-ag" "--preserve=^")
+        (loop for (source . target) in (worker-exposes (list resolved-cwd state-dir "/tmp") environment)
+              collect (expose source target))
+        (when (and policy-path (plusp (length policy-path)) (probe-file policy-path))
+          (list (expose (fs:realpath-resolve policy-path) policy-path)))
+        (list (format nil "--share=~a=~a" resolved-cwd resolved-cwd)
+              (format nil "--share=~a=~a" state-dir state-dir))
+        (loop for sub in '(".git/hooks" ".git/config")
+              for path = (format nil "~a/~a" resolved-cwd sub)
+              when (probe-file path)
+                collect (expose path path))
+        (when mask-dir
+          (loop for path in (project-env-files resolved-cwd)
+                collect (expose (format nil "~a/file" mask-dir) path)))
+        (list "--" "cl-ag" "--worker" "--stdio" "--cwd" resolved-cwd))))))
 
 (defun make-private-temp-dir (prefix)
   "Create a private mode-0700 directory under /tmp with PREFIX and return its path."
@@ -242,25 +178,22 @@ shares SPILL-DIR for private spill files, and masks credential directories when 
         finally (error 'cl-ag-error :format-control "Could not create private temp directory for ~a."
                                     :format-arguments (list prefix))))
 
-(defun worker-container-environment (spill-dir)
-  "Return the scrubbed host environment for launching `guix shell --container` with TMPDIR set."
-  (let ((base (remove-if (lambda (e) (uiop:string-prefix-p "TMPDIR=" e))
-                         (scrubbed-child-environment))))
-    (if spill-dir
-        (cons (format nil "TMPDIR=~a" spill-dir) base)
-        base)))
+(defun make-mask-dir ()
+  "Create a private temp directory holding an empty file `file` for masking."
+  (let ((dir (make-private-temp-dir "cl-ag-worker-mask")))
+    (posix:close (posix:open (format nil "~a/file" dir) (logior posix:o-wronly posix:o-creat) #o600))
+    dir))
 
-(defun worker-environment ()
-  "Build the minimal, secret-free environment passed to the isolated Lisp worker."
-  (remove nil
-          (list (format nil "HOME=~a" (or (posix:getenv "HOME") "/tmp"))
-                (format nil "USER=~a" (or (posix:getenv "USER") ""))
-                (format nil "LANG=~a" (or (posix:getenv "LANG") "en_US.utf8"))
-                "PATH="
-                (let ((loc (posix:getenv "GUIX_LOCPATH")))
-                  (when loc (format nil "GUIX_LOCPATH=~a" loc)))
-                (let ((pol (posix:getenv "CL_AG_POLICY_PATH")))
-                  (when pol (format nil "CL_AG_POLICY_PATH=~a" pol))))))
+(defun worker-container-environment (state-dir)
+  "Return the scrubbed host environment for `guix shell`, with TMPDIR set to STATE-DIR's spill
+directory and XDG_CACHE_HOME to its cache directory, so the image keeps its own ASDF cache."
+  (list* (format nil "TMPDIR=~a/spill" state-dir)
+         (format nil "XDG_CACHE_HOME=~a/cache" state-dir)
+         (remove-if (lambda (e)
+                      (or (uiop:string-prefix-p "TMPDIR=" e)
+                          (uiop:string-prefix-p "XDG_CACHE_HOME=" e)))
+                    (scrubbed-child-environment))))
+
 
 (defun worker-send-json (proc object)
   "Write JSON-encoded OBJECT line to worker PROC stdin."
@@ -319,118 +252,53 @@ Returns (VALUES DECODED STATUS) where STATUS is :OK, :TIMEOUT, or :CANCELLED."
           (ignore-errors (sb-ext:process-kill proc 9))))
       (ignore-errors (sb-ext:process-wait proc))
       (ignore-errors (sb-ext:process-close proc))))
-  (when (worker-spec-file client)
-    (ignore-errors (delete-file (worker-spec-file client)))
-    (setf (worker-spec-file client) nil))
-  (when (worker-launch-dir client)
-    (ignore-errors (posix:rmdir (worker-launch-dir client)))
-    (setf (worker-launch-dir client) nil))
-  (when (worker-mask-dir client)
-    (ignore-errors (posix:rmdir (worker-mask-dir client)))
-    (setf (worker-mask-dir client) nil))
-  (when (worker-spill-dir client)
-    (ignore-errors (posix:rmdir (worker-spill-dir client)))
-    (setf (worker-spill-dir client) nil))
-  (setf (worker-containerized-p client) nil))
-
-(defun worker-sync-mode-unlocked (client proc enabled)
-  "Send set-mode to live worker PROC while caller holds WORKER-LOCK."
-  (let ((id (prog1 (worker-next-id client) (incf (worker-next-id client))))
-        (deadline (+ (get-internal-real-time) (* 5 internal-time-units-per-second))))
-    (worker-send-json proc (json-object "id" id "op" "set-mode" "readOnly" (if enabled t nil)))
-    (multiple-value-bind (frame status) (worker-read-json proc :deadline deadline)
-      (declare (ignore frame))
-      (unless (eq status :ok)
-        (worker-kill-process-unlocked client)
-        (error 'cl-ag-error :format-control "Timed out synchronizing worker read-only mode.")))))
+  (let ((mask (worker-mask-dir client)))
+    (when mask
+      (ignore-errors (posix:unlink (format nil "~a/file" mask)))
+      (ignore-errors (posix:rmdir (format nil "~a/dir" mask)))
+      (ignore-errors (posix:rmdir mask))
+      (setf (worker-mask-dir client) nil))))
 
 (defun ensure-worker-started (client)
-  "Start the isolated SBCL worker process if not currently alive, cleaning up any dead process."
+  "Start the sandboxed SBCL worker process if not currently alive, cleaning up any dead process.
+Signals CL-AG-ERROR when Guix is unavailable, since the worker has no other sandbox."
   (let ((proc (worker-process client)))
     (unless (and proc (sb-ext:process-alive-p proc))
       (when proc
         (worker-kill-process-unlocked client))
-      (let* ((mode (worker-sandbox-mode client))
-             (use-container (not (eq mode :off)))
-             (cwd (or (worker-cwd client) (fs:cwd)))
-             (spill-dir (when use-container (make-private-temp-dir "cl-ag-worker-tmp")))
-             (mask-dir (when use-container (make-private-temp-dir "cl-ag-worker-mask")))
-             (launch-dir (when (eq mode :contain) (make-private-temp-dir "cl-ag-contain")))
-             (spec-file (when launch-dir (format nil "~a/launch.sexp" launch-dir))))
-        (setf (worker-spill-dir client) spill-dir
-              (worker-mask-dir client) mask-dir
-              (worker-launch-dir client) launch-dir
-              (worker-spec-file client) spec-file
-              (worker-containerized-p client) use-container)
-        (multiple-value-bind (program args env timeout-sec)
-            (ecase mode
-              (:contain
-               (let* ((bin (or (resolve-worker-binary-path client)
-                               (error 'cl-ag-error :format-control "Could not locate cl-ag binary for --contain.")))
-                      (store-item (or (store-item-for-path bin)
-                                      (error 'cl-ag-error :format-control "Binary ~a is not in /gnu/store for --contain."
-                                                          :format-arguments (list bin))))
-                      (closure (or (resolve-store-closure store-item)
-                                   (error 'cl-ag-error :format-control "Could not resolve Guix store closure for ~a."
-                                                       :format-arguments (list store-item))))
-                      (spec (worker-contain-spec bin closure
-                                                 :cwd cwd
-                                                 :read-only (worker-read-only-p client)
-                                                 :spill-dir spill-dir
-                                                 :mask-dir mask-dir)))
-                 (with-open-file (out spec-file :direction :output :if-exists :supersede :external-format :utf-8)
-                   (with-standard-io-syntax
-                     (let ((*print-readably* t) (*print-pretty* nil))
-                       (prin1 spec out)
-                       (terpri out))))
-                 (values bin (list "--contain" spec-file) (worker-environment) 15)))
-              (:guix
-               (multiple-value-bind (prog cmd-args)
-                   (worker-container-command client
-                                             :cwd cwd
-                                             :read-only (worker-read-only-p client)
-                                             :spill-dir spill-dir
-                                             :mask-dir mask-dir)
-                 (values prog cmd-args (worker-container-environment spill-dir) 60)))
-              (:off
-               (values (or (resolve-worker-binary-path client) "cl-ag")
-                       '("--worker" "--stdio") (worker-environment) 15)))
+      (unless (guix-binary-available-p)
+        (error 'cl-ag-error
+               :format-control "Cannot start the Lisp image: its sandbox needs guix on PATH and the Guix daemon socket ~a."
+               :format-arguments (list *guix-daemon-socket*)))
+      (let* ((cwd (or (worker-cwd client) (fs:cwd)))
+             (state-dir (worker-state-directory cwd))
+             (log (format nil "~a/worker.log" state-dir))
+             (mask-dir (setf (worker-mask-dir client) (make-mask-dir))))
+        (multiple-value-bind (program args)
+            (worker-container-command cwd state-dir :mask-dir mask-dir)
           (let ((new-proc (sb-ext:run-program
                            program args
                            :search t
                            :directory (uiop:ensure-directory-pathname cwd)
-                           :environment env
+                           :environment (worker-container-environment state-dir)
                            :external-format '(:utf-8 :replacement #\?)
                            :input :stream
                            :output :stream
-                           :error nil
+                           :error log
+                           :if-error-exists :supersede
                            :wait nil))
                 (deadline (+ (get-internal-real-time)
-                             (* timeout-sec internal-time-units-per-second))))
+                             (* 300 internal-time-units-per-second))))
             (setf (worker-process client) new-proc)
-            (multiple-value-bind (ready status) (worker-read-json new-proc :deadline deadline)
+            (multiple-value-bind (ready status)
+                (handler-case (worker-read-json new-proc :deadline deadline)
+                  (cl-ag-error () (values nil :eof)))
               (unless (and (eq status :ok) (equal (gethash "type" ready) "ready"))
                 (worker-kill-process-unlocked client)
                 (error 'cl-ag-error
-                       :format-control "Unexpected worker startup frame (~a): ~s"
-                       :format-arguments (list status ready))))
-            (when (worker-read-only-p client)
-              (worker-sync-mode-unlocked client new-proc t)))))))
+                       :format-control "Lisp image failed to start (~(~a~)); see ~a."
+                       :format-arguments (list status log)))))))))
   (worker-process client))
-
-(defun worker-set-read-only (client enabled)
-  "Synchronize read-only plan mode state with the isolated SBCL worker.
-Restarts containerized workers so kernel bind mounts switch between --expose and --share."
-  (bt:with-lock-held ((worker-lock client))
-    (let ((flag (not (null enabled)))
-          (changed (not (eq (not (null enabled)) (worker-read-only-p client)))))
-      (setf (worker-read-only-p client) flag)
-      (let ((proc (worker-process client)))
-        (when (and proc (sb-ext:process-alive-p proc))
-          (if (and changed (worker-containerized-p client))
-              (worker-kill-process-unlocked client)
-              (worker-sync-mode-unlocked client proc flag))))))
-  enabled)
 
 (defun worker-close (client)
   "Gracefully shut down the isolated SBCL worker process if running."
@@ -479,27 +347,17 @@ Restarts containerized workers so kernel bind mounts switch between --expose and
                                         :data (gethash "data" img))))))
       (values (format nil "~{~a~^~%~}" (nreverse parts)) ok images diff))))
 
-(defun worker-eval (client code &key (timeout 60) reset (read-only nil read-only-p))
-  "Evaluate Common Lisp CODE in the isolated worker with a client-side deadline and cancel check.
-Returns (VALUES TEXT OK-P IMAGES DIFF)."
+(defun worker-eval (client code &key (timeout 60) reset)
+  "Evaluate Common Lisp CODE in the sandboxed worker with a client-side deadline and cancel check.
+TIMEOUT is capped at *MAX-EVAL-TIMEOUT* seconds. Returns (VALUES TEXT OK-P IMAGES DIFF)."
   (when (worker-eval-fn client)
     (return-from worker-eval
       (funcall (worker-eval-fn client) code :timeout timeout :reset reset)))
+  (setf timeout (min timeout *max-eval-timeout*))
   (when reset
     (worker-close client))
   (bt:with-lock-held ((worker-lock client))
-    (when read-only-p
-      (let ((desired (not (null read-only))))
-        (when (not (eq desired (worker-read-only-p client)))
-          (setf (worker-read-only-p client) desired)
-          (when (and (worker-process client) (worker-containerized-p client))
-            (worker-kill-process-unlocked client)))))
-    (let* ((proc (ensure-worker-started client))
-           (effective-ro (if read-only-p (not (null read-only)) (worker-read-only-p client))))
-      (unless (or (worker-containerized-p client)
-                  (eq effective-ro (worker-read-only-p client)))
-        (setf (worker-read-only-p client) effective-ro)
-        (worker-sync-mode-unlocked client proc effective-ro))
+    (let ((proc (ensure-worker-started client)))
       (let* ((id (prog1 (worker-next-id client) (incf (worker-next-id client))))
              (deadline (+ (get-internal-real-time)
                           (round (* (+ (max 0.1 timeout) 2.0) internal-time-units-per-second)))))

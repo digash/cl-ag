@@ -2,7 +2,7 @@
 
 CL-AG is a Common Lisp coding agent for Linux. The same SBCL executable
 runs the terminal client, the Agent Client Protocol (ACP) server and the
-isolated Lisp evaluator.
+sandboxed Lisp evaluator.
 
 * Build and run
 
@@ -78,9 +78,32 @@ recent user requests of every session in the project and
 =~/.config/cl-ag/AGENTS.md=, never the project's =AGENTS.md=. The MCP client
 sends the gateway key only to the gateway's own host.
 
-The worker uses the installed
-Guix store closure for namespace isolation. For the Guix container backend,
-set =CL_AG_WORKER_SANDBOX= to =guix=. During local development,
+* Sandbox
+
+The Lisp image runs the installed =cl-ag= package under
+=guix shell --container --network --nesting=. It shares the host network
+and sees the whole store read-only, and Guix works inside it. Without
+=guix= on =PATH= and the Guix daemon socket, the image refuses to start.
+
+- Writable: the project directory, a per-project state directory under
+  =$XDG_STATE_HOME/cl-ag/projects/= (default =~/.local/state=) and a
+  private =/tmp=. Spilled output goes to the state directory's =spill=, and
+  =XDG_CACHE_HOME= points at its =cache=, so the image has its own ASDF
+  compile cache. Guix's own cache inside the image is there too.
+- Read-only: every existing directory named by a path variable of the
+  environment (names ending in =PATH= or =DIRS=, =GUIX_PROFILE=, and
+  configuration variables such as =OPENSSL_CONF= or =SSL_CERT_FILE=, a
+  file standing for its directory). Store entries, protected paths, the
+  setuid program directories, =~/.cache/common-lisp= and entries under a
+  writable mount are skipped.
+- =.git/hooks= and =.git/config= are mounted read-only. The =.env= files
+  present when the image starts are masked with an empty file.
+
+The environment is preserved inside the container with credentials
+scrubbed, and the home directory is empty. Mounts and namespaces are the
+only boundary: Lisp in the image may run programs and open sockets, while
+the file tools still refuse protected paths. Startup errors go to
+=worker.log= in the state directory. During local development,
 =CL_AG_GUIX_LOAD_PATH= can point to the checkout's =modules= directory.
 
 * Tests
