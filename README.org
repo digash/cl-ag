@@ -104,6 +104,28 @@ the file tools still refuse protected paths. Startup errors go to
 =worker.log= in the state directory. During local development,
 =CL_AG_GUIX_LOAD_PATH= can point to the checkout's =modules= directory.
 
+* Sly
+
+The image runs Slynk, so Emacs can connect to the same image the model
+uses. Slynk listens on =localhost= with no secret, on a port chosen when
+the image starts. The port is written to =slynk-port= in the project's
+state directory, =$XDG_STATE_HOME/cl-ag/projects/NAME-HASH/=, where =NAME=
+is the project directory's name and =HASH= the first 16 hex digits of the
+SHA-256 of its resolved path.
+
+#+begin_src emacs-lisp
+(sly-connect "localhost"
+             (with-temp-buffer
+               (insert-file-contents "~/.local/state/cl-ag/projects/NAME-HASH/slynk-port")
+               (read (current-buffer))))
+#+end_src
+
+The Slynk modules of Sly's default contribs (=sly-fancy=) are loaded into
+the executable, so connecting compiles nothing. Evaluation from Sly is not
+checked, and any local user can connect. Definitions made from Sly are
+visible to the model and the reverse; the model's REPL package is
+=CL-AG-USER=.
+
 * Tests
 
 The first suite exercises the controller and ACP with offline fixtures.

@@ -114,7 +114,7 @@ project's .env files. .git/hooks and .git/config are mounted read-only."
         (when mask-dir
           (loop for path in (project-env-files resolved-cwd)
                 collect (expose (format nil "~a/file" mask-dir) path)))
-        (list "--" "cl-ag" "--worker" "--stdio" "--cwd" resolved-cwd))))))
+        (list "--" "cl-ag" "--worker" "--stdio" "--cwd" resolved-cwd "--state-dir" state-dir))))))
 
 (defun make-private-temp-dir (prefix)
   "Create a private mode-0700 directory under /tmp with PREFIX and return its path."
