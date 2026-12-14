@@ -14,13 +14,9 @@
 (defparameter *guix-daemon-socket* "/var/guix/daemon-socket/socket"
   "Guix daemon socket that must exist before the worker sandbox can start.")
 
-(defparameter *expose-variable-scanner*
-  (re:create-scanner "(?:PATH|DIRS)$|^GUIX_PROFILE$|_CONF$|_CERT_(?:FILE|DIR)$|_CAINFO$|_CA_BUNDLE$")
-  "Pattern matching names of environment variables whose absolute entries are exposed to the worker.")
-
-(defparameter *never-exposed-paths*
-  '("/run/setuid-programs" "/run/privileged/bin" "~/.cache/common-lisp")
-  "Directories never exposed to the worker: the setuid program directories and the host's ASDF cache.")
+(defparameter *guix-container-paths*
+  '("/proc" "/sys" "/dev" "/tmp" "/bin/sh" "/etc/passwd" "/etc/group")
+  "Paths the guix container supplies itself; exposing the host's copy over them fails.")
 
 (defclass worker-client ()
   ((cwd :initarg :cwd :initform nil :accessor worker-cwd)
@@ -52,14 +48,6 @@
                                (posix:syscall-error () nil))))))
                (uiop:split-string path :separator '(#\:))))))
 
-(defun path-ancestor-or-equal-p (ancestor target)
-  "Return true when normalized POSIX directory ANCESTOR equals or contains TARGET."
-  (let ((a (string-right-trim "/" ancestor))
-        (b (string-right-trim "/" target)))
-    (or (zerop (length a))
-        (string= a b)
-        (uiop:string-prefix-p (concatenate 'string a "/") b))))
-
 (defun worker-state-directory (cwd)
   "Return the per-project state directory for project CWD, creating it and its spill and cache
 subdirectories with mode 0700. It lives under XDG_STATE_HOME or ~/.local/state."
@@ -73,50 +61,21 @@ subdirectories with mode 0700. It lives under XDG_STATE_HOME or ~/.local/state."
     (dolist (sub '("" "/spill" "/cache") dir)
       (fs:mkdir (concatenate 'string dir sub) :mode #o700))))
 
-(defun expose-directory (item)
-  "Return the normalized directory named by absolute path ITEM (its parent when ITEM is not a
-directory), or NIL when ITEM does not exist."
-  (let* ((lexical (fs:resolve-path item))
-         (mode (handler-case (posix:stat-mode (posix:stat lexical))
-                 (posix:syscall-error () nil))))
-    (cond ((null mode) nil)
-          ((posix:s-isdir mode) lexical)
-          (t (subseq lexical 0 (max 1 (position #\/ lexical :from-end t)))))))
-
-(defun worker-exposes (writable &optional (environment (scrubbed-child-environment)))
-  "Return (SOURCE . TARGET) read-only mounts, sorted by TARGET, for every existing directory
-named by ENVIRONMENT's path variables. SOURCE is the resolved directory and TARGET its path as
-named. Entries in the store, under a protected or never-exposed path, under one of the WRITABLE
-directories, or already visible through another mount are skipped."
-  (let ((never (mapcar #'fs:resolve-path *never-exposed-paths*))
-        (candidates nil)
-        (kept nil))
-    (flet ((under-p (dirs target source)
-             "True when TARGET or SOURCE lies in one of DIRS."
-             (some (lambda (dir)
-                     (or (path-ancestor-or-equal-p dir target)
-                         (path-ancestor-or-equal-p dir source)))
-                   dirs)))
-      (dolist (entry environment)
-        (let ((eq-pos (position #\= entry)))
-          (when (and eq-pos (re:scan *expose-variable-scanner* entry :end eq-pos))
-            (dolist (item (uiop:split-string (subseq entry (1+ eq-pos)) :separator ":"))
-              (let* ((target (and (uiop:string-prefix-p "/" item) (expose-directory item)))
-                     (source (and target (fs:realpath-resolve target))))
-                (unless (or (null target)
-                            (path-ancestor-or-equal-p "/gnu/store" target)
-                            (fs:protected-path-p target)
-                            (under-p writable target source)
-                            (under-p never target source))
-                  (pushnew (cons source target) candidates :test #'equal))))))))
-    (dolist (expose (sort candidates #'string< :key #'cdr) (nreverse kept))
-      (unless (some (lambda (k)
-                      (and (path-ancestor-or-equal-p (cdr k) (cdr expose))
-                           (string= (car expose)
-                                    (concatenate 'string (car k)
-                                                 (subseq (cdr expose) (length (cdr k)))))))
-                    kept)
-        (push expose kept)))))
+(defun root-exposes ()
+  "Return the host paths exposed read-only so the image sees the whole file system: each entry
+of /, with a directory holding one of *GUIX-CONTAINER-PATHS* replaced by its own entries, and
+the container paths themselves left out."
+  (flet ((entries (dir)
+           "Return the absolute paths of DIR's entries, without container paths."
+           (loop for name in (fs::dir-entries dir)
+                 for path = (format nil "~a/~a" (string-right-trim "/" dir) name)
+                 unless (member path *guix-container-paths* :test #'string=)
+                   collect path)))
+    (loop for path in (entries "/")
+          nconc (if (some (lambda (c) (uiop:string-prefix-p (concatenate 'string path "/") c))
+                          *guix-container-paths*)
+                    (entries path)
+                    (list path)))))
 
 (defun project-env-files (dir)
   "Return the files named .env under DIR."
@@ -129,15 +88,13 @@ directories, or already visible through another mount are skipped."
         when (and mode (posix:s-isreg mode) (string= name ".env"))
           collect path))
 
-(defun worker-container-command (cwd state-dir &key mask-dir load-path
-                                                    (environment (scrubbed-child-environment)))
+(defun worker-container-command (cwd state-dir &key mask-dir load-path)
   "Build (VALUES PROGRAM ARGS) launching cl-ag --worker under `guix shell --container --network
---nesting`. Shares CWD and STATE-DIR writable and preserves ENVIRONMENT, exposing its path
-directories read-only. With MASK-DIR (holding an empty `file`), masks the project's .env files.
-.git/hooks and .git/config are mounted read-only."
-  (let* ((resolved-cwd (fs:realpath-resolve cwd))
-         (guix-dir (or load-path (uiop:getenvp "CL_AG_GUIX_LOAD_PATH")))
-         (policy-path (posix:getenv "CL_AG_POLICY_PATH")))
+--nesting`. Exposes the whole file system read-only (ROOT-EXPOSES), shares CWD and STATE-DIR
+writable and preserves the environment. With MASK-DIR (holding an empty `file`), masks the
+project's .env files. .git/hooks and .git/config are mounted read-only."
+  (let ((resolved-cwd (fs:realpath-resolve cwd))
+        (guix-dir (or load-path (uiop:getenvp "CL_AG_GUIX_LOAD_PATH"))))
     (flet ((expose (source target)
              "Format a read-only guix shell mount of SOURCE at TARGET."
              (format nil "--expose=~a=~a" source target)))
@@ -147,10 +104,7 @@ directories read-only. With MASK-DIR (holding an empty `file`), masks the projec
         (list "shell" "--container" "--network" "--nesting" "--no-cwd")
         (when guix-dir (list (format nil "--load-path=~a" guix-dir)))
         (list "cl-ag" "--preserve=^")
-        (loop for (source . target) in (worker-exposes (list resolved-cwd state-dir "/tmp") environment)
-              collect (expose source target))
-        (when (and policy-path (plusp (length policy-path)) (probe-file policy-path))
-          (list (expose (fs:realpath-resolve policy-path) policy-path)))
+        (loop for path in (root-exposes) collect (expose path path))
         (list (format nil "--share=~a=~a" resolved-cwd resolved-cwd)
               (format nil "--share=~a=~a" state-dir state-dir))
         (loop for sub in '(".git/hooks" ".git/config")

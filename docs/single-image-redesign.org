@@ -72,7 +72,7 @@ in shell. The measured gains may not carry over.
 | Host exit | Exists in both modes; unchecked in bypass |
 | Fixed Data Handling denies | Apply to host programs in auto; absent in bypass |
 | Network | The image shares the host network |
-| Mounts | Writable: the project, a state directory and a private =/tmp=. Read-only: the whole =/gnu/store= and, with =--expose=, every existing directory named by the environment's path variables |
+| Mounts | Writable: the project, a state directory and a private =/tmp=. Read-only: the whole host file system, exposed entry by entry from =/= |
 | Image start | On demand per project, by the first client to open it |
 | Image lifetime | Stays up until explicitly killed |
 | cl-mcp | Stays a standalone service; not embedded |
@@ -88,8 +88,8 @@ Two processes per project.
 
 - *Image.* This is cl-ag: one long-running SBCL inside the sandbox. It holds
   the functions, the REPL state, every model's context and Slynk. It has the
-  network but no credentials: the environment is scrubbed and the credential
-  directories are not mounted.
+  network; the environment is scrubbed of credentials, but the credential
+  directories are readable with the rest of the file system.
 - *Controller.* The model's front end, as Emacs is the human's. It runs outside
   the sandbox, holds the API key, calls the model, speaks ACP, runs the host
   exit and calls the approver. The first =cl-ag --acp= for a project starts it;
@@ -189,21 +189,22 @@ minutes. Appending there leaves the cached prefix intact.
 
 ** Sandbox
 
-The image runs under =guix shell --container --network --nesting=, which cl-ag
-already supports as its second sandbox backend (=worker-container-command=,
-selected with =CL_AG_WORKER_SANDBOX=guix=). It gives private mount, PID, IPC,
-UTS and user namespaces, a read-only root, a private =/tmp= and an empty home.
+The image runs under =guix shell --container --network --nesting= with the
+whole host file system exposed read-only. It gives private mount, PID, IPC,
+UTS and user namespaces, a private =/tmp= and its own =/proc=, which shows
+only the image's processes.
 
 - =--network= shares the host network and mounts =resolv.conf=, =hosts=,
   =nsswitch.conf=, =services= and =protocols=.
 - =--nesting= mounts the whole =/gnu/store= read-only and makes Guix usable
   inside the container. It also shares, writable, the Guix daemon socket,
   =~/.cache/guix= and the profile and inferior GC-root directories.
-- =--expose= mounts, read-only, every existing directory named by the
-  environment's path variables, and the environment is preserved so those
-  variables keep their values inside. The controller resolves each entry and
-  skips any that is missing, under a protected path, or under a writable
-  mount.
+- =--expose= mounts every entry of =/= read-only at its own path, so the
+  image sees the whole host file system, the home directory included. Guix
+  cannot expose =/= itself, and it supplies some paths itself: =/proc=,
+  =/sys=, =/dev=, =/tmp=, =/bin/sh=, =/etc/passwd= and =/etc/group=. Those
+  stay the container's own; =/bin= and =/etc= are exposed entry by entry
+  around them. The environment is preserved.
 
 Writable mounts are kept to the minimum:
 
@@ -212,36 +213,13 @@ Writable mounts are kept to the minimum:
 - a private =/tmp=;
 - what =--nesting= shares, listed above.
 
-On a Guix System host with Guix Home the exposes come to:
+ASDF's compile cache, =~/.cache/common-lisp=, is read-only like the rest of
+the home directory, so the image keeps its own compile cache under the state
+directory.
 
-| Expose | Covers |
-|--------+--------|
-| =~/.guix-home= | the home profile's =bin= and =sbin=, =GUIX_PROFILE=, =GUIX_LOCPATH= |
-| =~/.config/guix= | =~/.config/guix/current/bin= |
-| =/var/guix/profiles= | the target of the =current= link |
-| =/run/current-system= | the system profile's =bin= and =sbin= |
-| configuration directories | variables such as =OPENSSL_CONF= |
-| =~/bin= | a =PATH= entry |
-
-A =PATH= entry that is a link into the store needs no expose. Tested on one
-such host with the first four exposes: 163,418 store entries were visible,
-writes to the store and to each exposed directory failed with a read-only
-error, and =guix --version= ran inside the container.
-
-Not exposed:
-
-- The setuid program directories. They hold =sudo=, =su=, =mount= and
-  =pkexec=, which cannot gain privilege inside a user namespace.
-- ASDF's compile cache, =~/.cache/common-lisp=. A read-only mount would stop
-  the image compiling. Recommended: give the image its own compile cache under
-  the state directory.
-- The credential directories =~/.ssh=, =~/.gnupg=, =~/.aws= and
-  =~/.password-store=. They are not named by any path variable and the
-  container's home is empty.
-
-The sandbox keeps its own =/proc=, which shows only the image's processes.
-The rest of the host stays invisible: no other checkouts and no home
-directory beyond the exposes.
+Tested on a Guix System host: writes to =/etc= and the home directory failed
+with a read-only error, the project and =/tmp= were writable, =/tmp= held
+only the image's files, and =git= and =guix= ran inside the container.
 
 What changes:
 
@@ -319,6 +297,10 @@ disconnects.
 
 * Accepted consequences
 
+- *The image can read every file the user can read,* credential directories
+  such as =~/.ssh= and =~/.password-store= included, and with the host network
+  it can send them anywhere. The file tools still refuse the protected paths;
+  arbitrary Lisp in the image does not.
 - *In-image code can send data anywhere.* The image has the host network and
   nothing checks its connections in either mode. For code running in the image
   a Data Handling rule rests on the model's instructions alone.
@@ -388,8 +370,7 @@ interpreters.
   modules need no loading at run time.
 - That HTTPS works inside the container, and where the CA bundle comes from.
 - That an SBCL image dumped inside the container restarts under =guix shell=.
-- The expose list on a foreign distribution, where =PATH= has entries outside
-  Guix.
+- The whole-file-system expose on a foreign distribution.
 - That store programs such as git run inside the sandbox.
 - That cl-mcp serves its tools to cl-ag's MCP client. cl-ag sends protocol
   version 2025-03-26, which cl-mcp's README lists as supported; the pairing is
@@ -419,7 +400,7 @@ the image.
    approver calls, tokens and cost per session. cl-ag has no benchmark, so the
    paper's numbers cannot be assumed.
 2. Sandbox: switch to the guix backend with =--network=, =--nesting= and the
-   path exposes; delete =contain.lisp=; add the =.git= and =.env= mounts;
+   whole file system exposed read-only; delete =contain.lisp=; add the =.git= and =.env= mounts;
    remove the guards. Drop =run=, =git= and =invoke=, widen the timeout,
    shorten the prompt.
 3. One image per project: the relay socket, the file tools dispatched in the

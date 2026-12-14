@@ -90,12 +90,10 @@ and sees the whole store read-only, and Guix works inside it. Without
   private =/tmp=. Spilled output goes to the state directory's =spill=, and
   =XDG_CACHE_HOME= points at its =cache=, so the image has its own ASDF
   compile cache. Guix's own cache inside the image is there too.
-- Read-only: every existing directory named by a path variable of the
-  environment (names ending in =PATH= or =DIRS=, =GUIX_PROFILE=, and
-  configuration variables such as =OPENSSL_CONF= or =SSL_CERT_FILE=, a
-  file standing for its directory). Store entries, protected paths, the
-  setuid program directories, =~/.cache/common-lisp= and entries under a
-  writable mount are skipped.
+- Read-only: the whole host file system, exposed entry by entry from =/=.
+  Only the paths the container supplies itself are the container's own:
+  =/proc=, =/sys=, =/dev=, =/tmp=, =/bin/sh=, =/etc/passwd= and
+  =/etc/group=.
 - =.git/hooks= and =.git/config= are mounted read-only. The =.env= files
   present when the image starts are masked with an empty file.
 
