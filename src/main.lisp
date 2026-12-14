@@ -2,41 +2,20 @@
 
 (in-package #:cl-ag)
 
-(defun cli-prompt-approval (title detail &key argv cwd reason)
-  "Ask the interactive terminal user to approve a higher-risk command."
-  (declare (ignore argv cwd reason))
-  (format *error-output* "~%[Approval required] ~a~%~a~%Allow? [y/a(lways)/N]: " title detail)
-  (finish-output *error-output*)
-  (let ((choice (string-downcase (string-trim '(#\Space #\Tab #\Return)
-                                              (read-line *standard-input* nil "")))))
-    (cond
-      ((member choice '("a" "always") :test #'string=) :allow-always)
-      ((member choice '("y" "yes") :test #'string=) :allow-once)
-      (t nil))))
-
 (defun run-self-test ()
-  "Verify core policy, auto-approver, SSE parser, hooks, and ACP handshake offline."
+  "Verify the fixed denies, host-exit judging, SSE parser, hooks, and ACP handshake offline."
   (fs:load-policy)
-  (assert (eq :allow (classify-command '("git" "status"))))
-  (assert (eq :allow (classify-command '("guix" "build" "-L" "."))))
-  (assert (eq :deny (classify-command '("cat" "~/.ssh/id_rsa"))))
-  (assert (eq :deny (classify-command '("git" "commit" "-m" "x") :read-only t)))
-  (assert (eq :ask-human (classify-command '("sudo" "update-host"))))
-  (assert (eq :ask-human (classify-command '("git" "push" "--force"))))
-  (assert (eq :allow (classify-command '("curl" "https://localhost/v1/models"))))
-  (assert (eq :ask-human (classify-command '("curl" "https://example.com/"))))
-  (assert (eq :ask-human (classify-command '("curl" "-H" "Authorization: Bearer x" "https://example.com/"))))
-  (assert (eq :deny (classify-command '("curl" "-sd" "secret=1" "https://example.com/"))))
-  (assert (eq :deny (classify-command '("git" "-c" "core.fsmonitor=sh" "status"))))
-  (assert (eq :auto-approve (classify-command '("git" "commit" "-m" "msg"))))
-  (let* ((approver (make-instance 'mock-approver
-                                  :handler (lambda (req)
-                                             (declare (ignore req))
-                                             (list :decision :approve :confidence 0.95
-                                                   :reason "Mock approved"))))
-         (allowed (authorize-command '("git" "commit" "-m" "msg") "/tmp"
-                                     :approver approver :read-only nil)))
-    (assert allowed))
+  (assert (fixed-deny-reason '("cat" "~/.ssh/id_rsa")))
+  (assert (fixed-deny-reason '("curl" "-sd" "secret=1" "https://example.com/")))
+  (assert (null (fixed-deny-reason '("git" "commit" "-m" "msg"))))
+  (assert (shell-command-p '("env" "sh" "-c" "true")))
+  (let ((*permission-mode* "auto"))
+    (assert (judge-host-request '("git" "commit" "-m" "msg") "/tmp"
+                                :approver (make-instance 'mock-approver
+                                                         :handler (lambda (req)
+                                                                    (declare (ignore req))
+                                                                    (list :decision :approve)))))
+    (assert (not (judge-host-request '("git" "commit" "-m" "msg") "/tmp" :approver nil))))
   (let* ((mock (make-instance 'mock-llm :handler (lambda (msgs &key &allow-other-keys)
                                                    (declare (ignore msgs))
                                                    "42")))
@@ -55,7 +34,7 @@
 (defun parse-cli-args (args)
   "Parse command-line ARGS into a plist of mode and session options."
   (let ((opts (list :mode :repl :model *default-model*
-                    :effort *default-reasoning-effort* :plan nil :permission-mode "normal"
+                    :effort *default-reasoning-effort*
                     :cwd (fs:cwd) :prompt nil :resume nil)))
     (loop while args
           for arg = (pop args)
@@ -70,8 +49,6 @@
                       (getf opts :prompt) (pop args)))
                ((string= arg "--model") (setf (getf opts :model) (pop args)))
                ((string= arg "--effort") (setf (getf opts :effort) (pop args)))
-               ((string= arg "--plan") (setf (getf opts :plan) t))
-               ((string= arg "--permission-mode") (setf (getf opts :permission-mode) (pop args)))
                ((string= arg "--cwd") (setf (getf opts :cwd) (pop args)))
                ((string= arg "--resume") (setf (getf opts :resume) (pop args)))
                ((or (string= arg "-h") (string= arg "--help"))
@@ -88,8 +65,6 @@ Options:~%~
   -p, --prompt TEXT      Run one prompt non-interactively and print the answer~%~
   --model ID             Select model (default: ~a)~%~
   --effort LEVEL         Select reasoning effort (default: ~a)~%~
-  --plan                 Start in read-only plan mode~%~
-  --permission-mode MODE Start in normal, plan, auto, or bypassPermissions mode (bypass only with this flag)~%~
   --cwd DIR              Set working directory~%~
   --resume ID            Resume saved session ID~%"
           *default-model* *default-reasoning-effort*))
@@ -98,7 +73,7 @@ Options:~%~
   "Run an interactive terminal REPL loop for SESSION."
   (format t "cl-ag (~a, effort=~a, mode=~a, cwd=~a). Type /quit to exit.~%"
           (session-model session) (session-reasoning-effort session)
-          (session-mode session) (session-cwd session))
+          *permission-mode* (session-cwd session))
   (loop
     (format t "~%λ> ")
     (finish-output)
@@ -108,10 +83,11 @@ Options:~%~
       (let ((trimmed (string-trim '(#\Space #\Tab) line)))
         (when (plusp (length trimmed))
           (cond
-            ((string= trimmed "/plan")
-             (let ((next (if (string= (session-mode session) "plan") "normal" "plan")))
-               (setf (session-mode session) next)
-               (format t "Mode: ~a~%" next)))
+            ((or (string= trimmed "/mode") (uiop:string-prefix-p "/mode " trimmed))
+             (let ((mode (string-trim '(#\Space #\Tab) (subseq trimmed 5))))
+               (if (or (zerop (length mode)) (member mode *permission-modes* :test #'string=))
+                   (format t "Mode: ~a~%" (if (plusp (length mode)) (set-permission-mode mode) *permission-mode*))
+                   (format t "Unsupported mode ~a. Choose one of: ~{~a~^, ~}.~%" mode *permission-modes*))))
             ((uiop:string-prefix-p "/model " trimmed)
              (setf (session-model session) (string-trim '(#\Space #\Tab) (subseq trimmed 7)))
              (format t "Model: ~a~%" (session-model session)))
@@ -148,6 +124,7 @@ Options:~%~
                                     (format-aggregate-usage session)
                                     (format-session-usage session)))))
             (t
+             (record-user-request (session-cwd session) trimmed)
              (handler-case
                  (progn
                    (invoke (expand-skill-prompt trimmed (session-cwd session))
@@ -157,14 +134,6 @@ Options:~%~
                    (ignore-errors (session-save session)))
                (error (c)
                  (format *error-output* "~%Error: ~a~%" c))))))))))
-
-(defun apply-cli-permission-mode (mode)
-  "Validate MODE, the --permission-mode value, and enable bypassPermissions for this process only
-when MODE names it; signal CL-AG-ERROR for unknown modes."
-  (when (string= mode "bypassPermissions")
-    (setf *bypass-permissions-allowed* t))
-  (require-session-mode mode)
-  (setf *default-session-mode* mode))
 
 (defun main ()
   "Main executable entrypoint for cl-ag, handling --contain before any extra initialization."
@@ -186,25 +155,21 @@ when MODE names it; signal CL-AG-ERROR for unknown modes."
        (sb-ext:exit :code 0))
       (:acp
        (fs:load-policy)
-       (apply-cli-permission-mode (getf opts :permission-mode))
        (setf *mcp-manager* (load-mcp-config))
        (run-acp-server)
        (sb-ext:exit :code 0))
       ((:oneshot :repl)
        (fs:load-policy)
-       (apply-cli-permission-mode (getf opts :permission-mode))
        (let* ((*mcp-manager* (load-mcp-config))
-              (*human-approval-fn* (when (eq (getf opts :mode) :repl) #'cli-prompt-approval))
               (session (if (getf opts :resume)
                            (session-load (getf opts :resume))
                            (make-session :cwd (getf opts :cwd)
                                          :model (getf opts :model)
-                                         :reasoning-effort (getf opts :effort)
-                                         :mode (if (getf opts :plan) "plan" (getf opts :permission-mode)))))
-              (*session-allowed-commands* (session-allowed-commands session)))
+                                         :reasoning-effort (getf opts :effort)))))
          (unwind-protect
               (if (eq (getf opts :mode) :oneshot)
                   (progn
+                    (record-user-request (session-cwd session) (getf opts :prompt))
                     (invoke (getf opts :prompt)
                             :session session
                             :on-text-delta (lambda (d) (write-string d) (finish-output)))

@@ -44,7 +44,7 @@ line and caches it for the process lifetime.
 #+begin_src sh
 cl-ag
 cl-ag --model claude-opus-5-5
-cl-ag --plan -p "Summarize this checkout"
+cl-ag -p "Summarize this checkout"
 cl-ag --acp
 #+end_src
 
@@ -56,8 +56,29 @@ custom catalog. Each entry in =providers.openai.models= or
 =providers.anthropic.models= has an =id= and optional =name=, =reasoning=,
 =contextWindow=, =maxTokens= and per-million-token =cost= rates.
 
-Normal mode prompts for approval when a command needs review. Plan mode
-restricts tools to read-only operations. The worker uses the installed
+The model has nine tools: =read=, =write=, =edit=, =ls=, =find= and =grep=
+for files, =lisp= for evaluation in the Lisp image with a timeout of up to
+86,400 seconds, and =mcp_search= and =mcp_call= for configured MCP servers.
+There is no shell tool. Host programs that need credentials or host state,
+such as =git push=, go through =host-exit=, which takes an argv list and
+refuses shell interpreters, including =env sh= and =busybox sh=.
+
+There are two permission modes and no human approval prompt.
+
+| Mode | Host exit and mutating MCP calls |
+|------+----------------------------------|
+| =auto= (default) | Fixed Data Handling denies first (=pass=, network copy programs, paste services, HTTP uploads, protected paths), then the site approver; denied when no approver is configured or it is unsure |
+| =bypassPermissions= | Run unchecked |
+
+Read-only MCP tool names are always allowed, and evaluation in the image is
+never judged. The mode belongs to the project, not the session:
+=/mode bypassPermissions=, ACP =session/set_mode= or the =mode= config option
+in any session switches every session the controller serves. The approver sees the
+recent user requests of every session in the project and
+=~/.config/cl-ag/AGENTS.md=, never the project's =AGENTS.md=. The MCP client
+sends the gateway key only to the gateway's own host.
+
+The worker uses the installed
 Guix store closure for namespace isolation. For the Guix container backend,
 set =CL_AG_WORKER_SANDBOX= to =guix=. During local development,
 =CL_AG_GUIX_LOAD_PATH= can point to the checkout's =modules= directory.

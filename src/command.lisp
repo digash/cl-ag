@@ -145,40 +145,43 @@ Returns (VALUES OUTPUT EXIT-CODE TIMED-OUT-P CANCELLED-P)."
             ""))
     (error () "")))
 
-(defun run-command (argv &key cwd (timeout 120) repo-summary (on-output *command-output-fn*))
-  "Authorize ARGV through the 4-tier gate and run it directly without a shell.
-Returns a plist with :OK, :EXIT-CODE, :OUTPUT, :TRUNCATED, :FULL-OUTPUT-PATH, :AUDIT."
-  (let* ((resolved-cwd (fs:check-path (or cwd (fs:cwd))))
-         (summary (or repo-summary
-                      (when (eq :auto-approve (classify-command argv :cwd resolved-cwd))
-                        (git-repo-summary resolved-cwd)))))
+(defun host-exit (argv &key cwd (timeout 120) (on-output *command-output-fn*))
+  "Run host program ARGV, a list of strings, in CWD on the host, outside the sandbox and
+without a shell. Shell interpreters are refused in every mode. In auto mode the call meets
+the fixed Data Handling denies and then the site approver, which denies when unsure; with no
+approver it is denied. In bypassPermissions it runs unchecked. Signals POLICY-DENIED when
+refused, AGENT-ABORTED when cancelled. Returns a plist with :OK, :EXIT-CODE, :TIMED-OUT,
+:OUTPUT, :TRUNCATED, :FULL-OUTPUT-PATH and :AUDIT."
+  (unless (and (consp argv) (every #'stringp argv) (plusp (length (first argv))))
+    (error 'policy-denied :format-control "Host exit needs a nonempty argv list of strings, got ~s."
+                          :format-arguments (list argv)))
+  (when (shell-command-p argv)
+    (error 'policy-denied :format-control "Host exit refuses shell interpreters: ~{~a~^ ~}"
+                          :format-arguments (list argv)))
+  (let ((dir (fs:resolve-path (or cwd (fs:cwd)))))
     (multiple-value-bind (allowed audit)
-        (authorize-command argv resolved-cwd :repo-summary summary)
+        (judge-host-request argv dir
+                            :repo-summary (when (and *approver* (not (bypass-permissions-p))
+                                                     (not (fixed-deny-reason argv dir)))
+                                            (git-repo-summary dir)))
       (unless allowed
-        (error 'policy-denied
-               :format-control "Command blocked (~a): ~a"
-               :format-arguments (list (getf audit :decision) (getf audit :reason))))
+        (error 'policy-denied :format-control "Host exit blocked (~a): ~a"
+                              :format-arguments (list (getf audit :decision) (getf audit :reason))))
       (multiple-value-bind (raw-output exit-code timed-out cancelled)
-          (run-process-supervised argv :cwd resolved-cwd :timeout timeout :on-output on-output)
+          (run-process-supervised argv :cwd dir :timeout timeout :on-output on-output)
         (when cancelled
-          (error 'agent-aborted :format-control "Command cancelled: ~{~a~^ ~}"
+          (error 'agent-aborted :format-control "Host exit cancelled: ~{~a~^ ~}"
                                 :format-arguments (list argv)))
-        (let ((annotated (if timed-out
-                             (format nil "~a~%[Command timed out after ~d seconds.]~%"
-                                     raw-output timeout)
-                             raw-output)))
-          (multiple-value-bind (inline truncated full-path)
-              (truncate-utf8-with-spill "cl-ag-cmd" annotated)
-            (list :ok (and (not timed-out) (zerop exit-code))
-                  :exit-code exit-code
-                  :timed-out timed-out
-                  :output inline
-                  :truncated truncated
-                  :full-output-path full-path
-                  :audit audit)))))))
-
-(defun run-git (args &key cwd (timeout 120) (on-output *command-output-fn*))
-  "Execute git with string list ARGS in CWD through the supervised command runner."
-  (unless (and (listp args) (every #'stringp args) (plusp (length args)))
-    (error 'cl-ag-error :format-control "git args must be a nonempty list of strings."))
-  (run-command (cons "git" args) :cwd cwd :timeout timeout :on-output on-output))
+        (multiple-value-bind (inline truncated full-path)
+            (truncate-utf8-with-spill "cl-ag-cmd"
+                                      (if timed-out
+                                          (format nil "~a~%[Command timed out after ~d seconds.]~%"
+                                                  raw-output timeout)
+                                          raw-output))
+          (list :ok (and (not timed-out) (eql 0 exit-code))
+                :exit-code exit-code
+                :timed-out timed-out
+                :output inline
+                :truncated truncated
+                :full-output-path full-path
+                :audit audit))))))

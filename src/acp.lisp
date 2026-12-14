@@ -12,8 +12,6 @@
    (active-turns :initform (make-hash-table :test #'equal) :reader acp-active-turns)
    (steering-queues :initform (make-hash-table :test #'equal) :reader acp-steering-queues)
    (cancel-flags :initform (make-hash-table :test #'equal) :reader acp-cancel-flags)
-   (pending-perms :initform (make-hash-table :test #'equal) :reader acp-pending-perms)
-   (next-server-id :initform 10000 :accessor acp-next-server-id)
    (llm-factory :initarg :llm-factory :initform nil :reader acp-llm-factory)
    (approver :initarg :approver :initform nil :reader acp-approver)
    (synchronous-p :initarg :synchronous-p :initform nil :reader acp-synchronous-p))
@@ -46,38 +44,17 @@
                                 "params" (json-object "sessionId" session-id
                                                       "update" update))))
 
-(defvar *default-session-mode* "normal"
-  "Mode that new ACP sessions start in; set from --permission-mode at process start.")
-
 (defparameter *acp-mode-specs*
-  '(("normal" "Normal"
-     "Structured file tools, supervised git/run with optional auto-approver, and isolated Lisp.")
-    ("plan" "Plan"
-     "Read-only exploration mode; writes, edits, and mutating commands are blocked.")
-    ("auto" "Auto"
-     "Like normal, but the auto-approver decides every escalation and no human is asked.")
+  '(("auto" "Auto"
+     "Host-exit and mutating MCP calls meet the fixed denies and the site approver; no human is asked.")
     ("bypassPermissions" "Bypass permissions"
-     "Runs every command without a prompt, except hard denies. Only when the process was started with bypassPermissions."))
-  "Canonical ACP execution mode definitions as (ID NAME DESCRIPTION) triples.")
-
-(defun acp-mode-specs-available ()
-  "Return the *ACP-MODE-SPECS* entries this process can run; bypassPermissions only when it was started with it."
-  (remove-if (lambda (spec)
-               (and (string= (first spec) "bypassPermissions")
-                    (not *bypass-permissions-allowed*)))
-             *acp-mode-specs*))
-
-(defun require-session-mode (mode)
-  "Return MODE when this process can run it, otherwise signal CL-AG-ERROR naming it."
-  (if (find mode (acp-mode-specs-available) :key #'first :test #'equal)
-      mode
-      (error 'cl-ag-error :format-control "Unsupported permission mode: ~a"
-                          :format-arguments (list mode))))
+     "Host-exit and MCP calls run unchecked. Applies to every session of this project."))
+  "ACP permission mode definitions as (ID NAME DESCRIPTION) triples, one per *PERMISSION-MODES* entry.")
 
 (defun acp-available-modes ()
-  "Return the ACP availableModes vector for the modes this process can run."
+  "Return the ACP availableModes vector."
   (coerce
-   (loop for (id name desc) in (acp-mode-specs-available)
+   (loop for (id name desc) in *acp-mode-specs*
          collect (json-object "id" id "name" name "description" desc))
    'vector))
 
@@ -110,7 +87,7 @@
             'vector))
          (mode-options
            (coerce
-            (loop for (id name desc) in (acp-mode-specs-available)
+            (loop for (id name desc) in *acp-mode-specs*
                   collect (json-object "value" id "name" name "description" desc))
             'vector)))
     (vector
@@ -132,8 +109,8 @@
                   "id" "mode"
                   "category" "mode"
                   "name" "Mode"
-                  "description" "Select the permission mode for this session."
-                  "currentValue" (session-mode session)
+                  "description" "Select the permission mode shared by every session of this project."
+                  "currentValue" *permission-mode*
                   "options" mode-options))))
 
 (defun acp-send-config-options-update (server session)
@@ -146,8 +123,9 @@
   "Return the ACP availableCommands vector covering built-in slash commands and skills."
   (let ((builtins
           (list
-           (json-object "name" "plan"
-                        "description" "Toggle normal and read-only plan mode.")
+           (json-object "name" "mode"
+                        "description" "Show or set the permission mode shared by every session of this project."
+                        "input" (json-object "hint" "auto|bypassPermissions"))
            (json-object "name" "model"
                         "description" "Switch the active model."
                         "input" (json-object "hint" "<model-id>"))
@@ -277,7 +255,7 @@ ACP-ACTIVE-TURNS atomically under ACP-STATE-LOCK so later steering gets promptRe
   (json-object
    "sessionId" (session-id session)
    "configOptions" (acp-config-options session)
-   "modes" (json-object "currentModeId" (session-mode session)
+   "modes" (json-object "currentModeId" *permission-mode*
                         "availableModes" (acp-available-modes))
    "models" (json-object "currentModelId" (session-model session)
                          "availableModels" (acp-available-models))))
@@ -337,28 +315,11 @@ ACP-ACTIVE-TURNS atomically under ACP-STATE-LOCK so later steering gets promptRe
            ((stringp pattern)
             (format nil "\"~a\"" (acp-single-line-preview pattern 60)))
            (t name))))
-      ((string= name "git")
-       (let ((argv (gethash "args" args)))
-         (if (and (vectorp argv) (plusp (length argv)))
-             (acp-single-line-preview (format nil "git ~{~a~^ ~}" (coerce argv 'list)) 80)
-             "git")))
-      ((string= name "run")
-       (let ((prog (gethash "program" args))
-             (argv (gethash "args" args)))
-         (if (and (stringp prog) (plusp (length prog)))
-             (let ((parts (cons prog (when (vectorp argv) (coerce argv 'list)))))
-               (acp-single-line-preview (format nil "~{~a~^ ~}" parts) 80))
-             name)))
       ((string= name "lisp")
        (let ((preview (acp-single-line-preview (gethash "code" args) 64)))
          (if (plusp (length preview))
              (format nil "lisp ~a" preview)
              "lisp")))
-      ((string= name "invoke")
-       (let ((preview (acp-single-line-preview (gethash "task" args) 64)))
-         (if (plusp (length preview))
-             (format nil "invoke ~a" preview)
-             "invoke")))
       ((string= name "mcp_search")
        (let ((server (gethash "server" args))
              (query (gethash "query" args)))
@@ -425,6 +386,11 @@ ACP-ACTIVE-TURNS atomically under ACP-STATE-LOCK so later steering gets promptRe
             server sid
             (json-object "sessionUpdate" "user_message_chunk"
                          "content" (json-object "type" "text" "text" text)))))
+        (:summary
+         (acp-send-update
+          server sid
+          (json-object "sessionUpdate" "agent_message_chunk"
+                       "content" (json-object "type" "text" "text" (or (getf msg :content) "")))))
         (:assistant
          (let ((reasoning (getf msg :reasoning))
                (content (getf msg :content))
@@ -534,8 +500,7 @@ ACP-ACTIVE-TURNS atomically under ACP-STATE-LOCK so later steering gets promptRe
         (or (session-worker-client session)
             (setf (session-worker-client session)
                   (make-instance 'worker-client
-                                 :cwd (session-cwd session)
-                                 :read-only-p (string= (session-mode session) "plan")))))))
+                                 :cwd (session-cwd session)))))))
 
 (defun acp-resolve-session-for-restore (server sid cwd)
   "Find validated SID in SERVER's memory or load it from disk, registering it in SERVER."
@@ -549,9 +514,6 @@ ACP-ACTIVE-TURNS atomically under ACP-STATE-LOCK so later steering gets promptRe
         (bt:with-lock-held ((acp-state-lock server))
           (remhash (session-id session) (acp-deleted-sessions server))
           (setf (gethash (session-id session) (acp-sessions server)) session))
-        (when (session-worker-client session)
-          (worker-set-read-only (session-worker-client session)
-                                (string= (session-mode session) "plan")))
         session))))
 
 (defun acp-extract-prompt (blocks)
@@ -575,78 +537,15 @@ ACP-ACTIVE-TURNS atomically under ACP-STATE-LOCK so later steering gets promptRe
     (values (format nil "~{~a~^~%~}" (nreverse text-parts))
             (nreverse images))))
 
-(defun acp-request-permission (server session-id tool-call-id title detail raw-input)
-  "Send a session/request_permission JSON-RPC request to agent-shell and block for the outcome.
-Returns :ALLOW-ALWAYS, :ALLOW-ONCE, or NIL."
-  (let* ((req-id (bt:with-lock-held ((acp-state-lock server))
-                   (prog1 (acp-next-server-id server)
-                     (incf (acp-next-server-id server)))))
-         (lock (bt:make-lock "cl-ag-perm-wait"))
-         (cv (bt:make-condition-variable :name "cl-ag-perm-cv"))
-         (box (list :session-id session-id :lock lock :cv cv :done nil :decision nil)))
-    (bt:with-lock-held ((acp-state-lock server))
-      (setf (gethash req-id (acp-pending-perms server)) box))
-    (acp-write-frame
-     server
-     (json-object
-      "jsonrpc" "2.0"
-      "id" req-id
-      "method" "session/request_permission"
-      "params" (json-object
-                "sessionId" session-id
-                "toolCall" (json-object
-                            "toolCallId" (or tool-call-id (format nil "perm-~d" req-id))
-                            "title" title
-                            "kind" "execute"
-                            "status" "pending"
-                            "rawInput" (or raw-input (json-object "detail" detail))
-                            "content" (vector (json-object
-                                               "type" "content"
-                                               "content" (json-object "type" "text" "text" detail))))
-                "options" (vector
-                           (json-object "optionId" "allow_once"
-                                        "name" "Allow once"
-                                        "kind" "allow_once")
-                           (json-object "optionId" "allow_always"
-                                        "name" "Allow always"
-                                        "kind" "allow_always")
-                           (json-object "optionId" "reject_once"
-                                        "name" "Reject"
-                                        "kind" "reject_once")))))
-    (unwind-protect
-         (bt:with-lock-held (lock)
-           (loop until (or (getf box :done) (cancelled-p))
-                 do (bt:condition-wait cv lock :timeout 0.2))
-           (unless (cancelled-p) (getf box :decision)))
-      (bt:with-lock-held ((acp-state-lock server))
-        (remhash req-id (acp-pending-perms server))))))
-
-(defun acp-resolve-permission-response (server id msg)
-  "Complete a waiting session/request_permission call from client response MSG."
-  (let ((box (bt:with-lock-held ((acp-state-lock server))
-               (gethash id (acp-pending-perms server)))))
-    (when box
-      (let* ((outcome (json-get msg "result" "outcome"))
-             (kind (and (hash-table-p outcome) (gethash "outcome" outcome)))
-             (opt (and (hash-table-p outcome) (gethash "optionId" outcome)))
-             (decision (when (equal kind "selected")
-                         (cond
-                           ((equal opt "allow_always") :allow-always)
-                           ((member opt '("allow_once" "allow") :test #'equal) :allow-once)
-                           (t nil)))))
-        (bt:with-lock-held ((getf box :lock))
-          (setf (getf box :decision) decision
-                (getf box :done) t)
-          (bt:condition-notify (getf box :cv)))))))
-
-(defun acp-apply-session-mode (session mode &key (persist t))
-  "Validate MODE against the modes this process can run, then update SESSION's mode, synchronize its worker, and optionally persist."
-  (require-session-mode mode)
-  (setf (session-mode session) mode)
-  (when (session-worker-client session)
-    (worker-set-read-only (session-worker-client session) (string= mode "plan")))
-  (when (and persist (session-messages session))
-    (ignore-errors (session-save session)))
+(defun acp-set-mode (server mode)
+  "Set the controller's shared permission MODE and announce it to every session SERVER serves."
+  (set-permission-mode mode)
+  (dolist (session (bt:with-lock-held ((acp-state-lock server))
+                     (loop for session being the hash-values of (acp-sessions server)
+                           collect session)))
+    (acp-send-update server (session-id session)
+                     (json-object "sessionUpdate" "current_mode_update" "currentModeId" mode))
+    (acp-send-config-options-update server session))
   mode)
 
 (defun acp-apply-session-model (session model &key (persist t))
@@ -657,19 +556,25 @@ Returns :ALLOW-ALWAYS, :ALLOW-ONCE, or NIL."
   model)
 
 (defun acp-handle-slash-command (server session prompt-text)
-  "Handle built-in /plan, /model, /effort, /compact, /autocompact, /status, /reset, and /help commands.
+  "Handle built-in /mode, /model, /effort, /compact, /autocompact, /status, /reset, and /help commands.
 Returns T when handled (after streaming the response), or NIL for ordinary prompts."
   (let ((trimmed (string-trim '(#\Space #\Tab #\Newline) prompt-text)))
     (cond
-      ((string= trimmed "/plan")
-       (let ((next (if (string= (session-mode session) "plan") "normal" "plan")))
-         (acp-apply-session-mode session next :persist nil)
-         (acp-send-config-options-update server session)
+      ((or (string= trimmed "/mode") (uiop:string-prefix-p "/mode " trimmed))
+       (let ((mode (string-trim '(#\Space #\Tab) (subseq trimmed 5))))
          (acp-send-update server (session-id session)
                           (json-object "sessionUpdate" "agent_message_chunk"
                                        "content" (json-object
                                                   "type" "text"
-                                                  "text" (format nil "Switched mode to ~a." next))))
+                                                  "text" (cond
+                                                           ((zerop (length mode))
+                                                            (format nil "Mode: ~a." *permission-mode*))
+                                                           ((member mode *permission-modes* :test #'string=)
+                                                            (acp-set-mode server mode)
+                                                            (format nil "Switched every session of this project to ~a." mode))
+                                                           (t
+                                                            (format nil "Unsupported mode ~a. Choose one of: ~{~a~^, ~}."
+                                                                    mode *permission-modes*))))))
          t))
       ((uiop:string-prefix-p "/model " trimmed)
        (let ((model (string-trim '(#\Space #\Tab) (subseq trimmed 7))))
@@ -761,7 +666,7 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
                                                                (session-id session)
                                                                (session-model session)
                                                                (session-reasoning-effort session)
-                                                               (session-mode session)
+                                                               *permission-mode*
                                                                (if (session-autocompact-p session) "on" "off")
                                                                (session-cwd session)
                                                                (length (session-messages session))
@@ -785,7 +690,7 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
        (acp-send-update server (session-id session)
                         (json-object "sessionUpdate" "agent_message_chunk"
                                      "content" (json-object "type" "text"
-                                                            "text" "Commands: /plan, /model <id>, /effort <level>, /compact [instructions], /autocompact [on|off|toggle], /skill:<name>, /usage [all], /status, /reset, /help")))
+                                                            "text" "Commands: /mode [auto|bypassPermissions], /model <id>, /effort <level>, /compact [instructions], /autocompact [on|off|toggle], /skill:<name>, /usage [all], /status, /reset, /help")))
        t)
       (t nil))))
 
@@ -793,7 +698,6 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
   "Execute one ACP session/prompt turn for SESSION and reply with stopReason and usage."
   (let* ((sid (session-id session))
          (cancel-flag (or pre-cancel-flag (list nil)))
-         (active-tool-id nil)
          (replied-p nil)
          (tool-output-buffers (make-hash-table :test #'equal)))
     (unless pre-cancel-flag
@@ -809,14 +713,7 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
                      (setf replied-p t))
                    (let* ((*cancel-flag* cancel-flag)
                           (*worker-client* (ensure-session-worker session))
-                          (*session-allowed-commands* (session-allowed-commands session))
                           (*approver* (or (acp-approver server) *approver*))
-                          (*human-approval-fn*
-                            (lambda (title detail &key argv cwd reason)
-                              (declare (ignore reason))
-                              (acp-request-permission
-                               server sid active-tool-id title detail
-                               (json-object "argv" (coerce argv 'vector) "cwd" cwd))))
                           (llm (acp-make-session-llm server session))
                           (*llm-backend* llm)
                           (expanded-prompt (expand-skill-prompt prompt-text (session-cwd session)))
@@ -850,6 +747,7 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
                                       active-thought-buf nil
                                       last-thought-title ""
                                       last-thought-emit 0))))
+                       (record-user-request (session-cwd session) prompt-text)
                        (when (zerop (length (session-title session)))
                          (let ((title (sanitize-session-title prompt-text)))
                            (when (plusp (length title))
@@ -926,7 +824,6 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
                                         :on-tool-start
                                         (lambda (cid name kind raw-args)
                                           (finish-active-thought)
-                                          (setf active-tool-id cid)
                                           (setf (gethash cid tool-output-buffers) (make-string-output-stream))
                                           (let ((locations (acp-tool-call-locations name raw-args (session-cwd session)))
                                                 (update (json-object "sessionUpdate" "tool_call"
@@ -963,7 +860,6 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
                                         :on-tool-end
                                         (lambda (cid name res)
                                           (declare (ignore name))
-                                          (setf active-tool-id nil)
                                           (remhash cid tool-output-buffers)
                                           (acp-send-update
                                            server sid
@@ -1015,18 +911,11 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
           (remhash sid (acp-steering-queues server)))))))
 
 (defun acp-cancel-session (server session-id)
-  "Signal cancellation for SESSION-ID and wake only SESSION-ID's pending permission waits."
+  "Signal cancellation of SESSION-ID's active turn."
   (bt:with-lock-held ((acp-state-lock server))
     (let ((flag (gethash session-id (acp-cancel-flags server))))
       (when (consp flag)
-        (setf (car flag) t)))
-    (maphash (lambda (id box)
-               (declare (ignore id))
-               (when (equal (getf box :session-id) session-id)
-                 (bt:with-lock-held ((getf box :lock))
-                   (setf (getf box :done) t (getf box :decision) nil)
-                   (bt:condition-notify (getf box :cv)))))
-             (acp-pending-perms server))))
+        (setf (car flag) t)))))
 
 (defun acp-handle-message (server msg)
   "Dispatch one decoded ACP JSON-RPC 2.0 message hash table MSG."
@@ -1034,8 +923,8 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
         (id (gethash "id" msg))
         (params (or (gethash "params" msg) (json-object))))
     (cond
-      ((and (null method) id)
-       (acp-resolve-permission-response server id msg))
+      ((null method)
+       nil)
       ((equal method "initialize")
        (acp-send-result
         server id
@@ -1050,7 +939,7 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
                                                                  "fork" (json-object)
                                                                  "delete" (json-object)
                                                                  "systemPrompt" (json-object)))
-         "modes" (json-object "currentModeId" *default-session-mode*
+         "modes" (json-object "currentModeId" *permission-mode*
                               "availableModes" (acp-available-modes))
          "_meta" (json-object "steering" (json-object "supported" t)))))
       ((equal method "authenticate")
@@ -1061,7 +950,7 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
          (if (and raw-cwd (not (stringp raw-cwd)))
              (acp-send-error server id -32602 "cwd must be a string.")
              (let* ((cwd (or raw-cwd (fs:cwd)))
-                    (session (make-session :cwd cwd :mode *default-session-mode*)))
+                    (session (make-session :cwd cwd)))
                (acp-apply-system-prompt-param session params)
                (bt:with-lock-held ((acp-state-lock server))
                  (remhash (session-id session) (acp-deleted-sessions server))
@@ -1125,6 +1014,8 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
                         (push (list :role :user :content expanded :images images)
                               (gethash sid (acp-steering-queues server)))
                         t))))
+             (when injected
+               (record-user-request cwd text))
              (acp-send-result server id
                               (json-object "outcome"
                                            (if injected "injected" "promptRequired")))))))
@@ -1132,15 +1023,17 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
        (acp-send-result server id (acp-list-sessions-payload server params)))
       ((equal method "session/set_mode")
        (let* ((sid (gethash "sessionId" params))
-              (mode (or (gethash "modeId" params) "normal"))
+              (mode (gethash "modeId" params))
               (session (bt:with-lock-held ((acp-state-lock server))
                          (gethash sid (acp-sessions server)))))
-         (if session
-             (progn
-               (acp-apply-session-mode session mode)
-               (acp-send-config-options-update server session)
-               (acp-send-result server id (json-object)))
-             (acp-send-error server id -32602 "Unknown sessionId."))))
+         (cond
+           ((null session)
+            (acp-send-error server id -32602 "Unknown sessionId."))
+           ((not (member mode *permission-modes* :test #'equal))
+            (acp-send-error server id -32602 (format nil "Unsupported mode: ~a" mode)))
+           (t
+            (acp-set-mode server mode)
+            (acp-send-result server id (json-object))))))
       ((equal method "session/set_model")
        (let* ((sid (gethash "sessionId" params))
               (model (or (gethash "modelId" params) *default-model*))
@@ -1166,8 +1059,11 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
            ((not (stringp val))
             (acp-send-error server id -32602 (format nil "Expected string value for config option: ~a" cid)))
            ((equal cid "mode")
-            (acp-apply-session-mode session val)
-            (acp-send-result server id (json-object "configOptions" (acp-config-options session))))
+            (if (member val *permission-modes* :test #'equal)
+                (progn
+                  (acp-set-mode server val)
+                  (acp-send-result server id (json-object "configOptions" (acp-config-options session))))
+                (acp-send-error server id -32602 (format nil "Unsupported mode: ~a" val))))
            ((equal cid "model")
             (acp-apply-session-model session val)
             (acp-send-auth-status-update server (session-model session))
