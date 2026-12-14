@@ -3,84 +3,86 @@
 (in-package #:cl-ag)
 
 (defvar *approver* nil
-  "Active CLOS auto-approver instance for higher-risk command evaluation.")
+  "Site approver instance that judges host-exit and mutating MCP calls in auto mode.")
 
-(defvar *human-approval-fn* nil
-  "Optional callback (LAMBDA (TITLE DETAIL &KEY ARGV CWD REASON)) returning :ALLOW-ALWAYS,
-truthy (:ALLOW-ONCE or T), or NIL.")
+(defparameter *permission-modes* '("auto" "bypassPermissions")
+  "Permission modes a controller can run.")
 
-(defvar *session-allowed-commands* nil
-  "Optional equal hash table of normalized command approval keys granted for the active session.")
+(defvar *permission-mode* "auto"
+  "Permission mode of this controller's project image, shared by every session it serves.
+Change it with SET-PERMISSION-MODE; sessions never rebind it.")
 
-(defvar *permission-mode* "normal"
-  "Permission mode of the innermost INVOKE: \"normal\", \"plan\", \"auto\", or \"bypassPermissions\".")
+(defun set-permission-mode (mode)
+  "Set the shared permission mode to MODE and return it; signal CL-AG-ERROR for unknown modes."
+  (unless (member mode *permission-modes* :test #'equal)
+    (error 'cl-ag-error :format-control "Unsupported permission mode: ~a"
+                        :format-arguments (list mode)))
+  (setf *permission-mode* mode))
 
-(defvar *bypass-permissions-allowed* nil
-  "True only when this process was started with --permission-mode bypassPermissions.
-ACP session/set_mode cannot enable bypassPermissions without it.")
-
-(defun bypass-permissions-active-p ()
-  "Return true when the active mode is bypassPermissions and this process allowed it at startup."
-  (and *bypass-permissions-allowed* (string= *permission-mode* "bypassPermissions")))
-
-(defun auto-permission-mode-p ()
-  "Return true when the active permission mode is auto, where escalations are decided without asking a human."
-  (string= *permission-mode* "auto"))
-
-(defun effective-authorization-tier (tier read-only)
-  "Return the tier that TIER runs as under the active permission mode.
-Hard denies and allows are unchanged. Read-only (plan) sessions are unchanged. Bypass runs
-every non-denied command without a prompt. Auto sends human-confirmed commands to the auto-approver,
-which decides every escalation itself and never asks a human."
-  (cond ((or read-only (member tier '(:deny :allow))) tier)
-        ((bypass-permissions-active-p) :bypass)
-        ((and (auto-permission-mode-p) (eq tier :ask-human)) :auto-approve)
-        (t tier)))
+(defun bypass-permissions-p ()
+  "Return true when the shared permission mode is bypassPermissions."
+  (string= *permission-mode* "bypassPermissions"))
 
 (defvar *audit-log-fn* nil
-  "Optional callback (LAMBDA (RECORD)) recording every command authorization decision.")
+  "Optional callback (LAMBDA (RECORD)) recording every host-exit and MCP authorization decision.")
 
-(defvar *current-task* ""
-  "Current user request or turn goal supplied as context to the auto-approver.")
+(defvar *user-requests* (make-hash-table :test #'equal)
+  "Controller-held recent user requests per project directory, newest first.")
 
-(defvar *recent-user-tasks* nil
-  "Recent user turn prompts in chronological order supplied as scope context to the auto-approver.")
+(defvar *user-requests-lock* (bt:make-lock "cl-ag-user-requests")
+  "Lock guarding *USER-REQUESTS*.")
 
-(defun read-project-instructions (cwd &optional (max-chars 10000))
-  "Read bounded AGENTS.md workflow guidance from CWD for the auto-approver context, or return NIL."
-  (when (and (stringp cwd) (plusp (length cwd)))
-    (let ((path (format nil "~a/AGENTS.md" (string-right-trim "/" cwd))))
-      (when (probe-file path)
-        (handler-case
-            (let ((text (uiop:read-file-string path)))
-              (if (> (length text) max-chars)
-                  (format nil "~a~%[AGENTS.md truncated]" (subseq text 0 max-chars))
-                  text))
-          (error () nil))))))
+(defparameter *user-request-limit* 10
+  "Number of recent user requests kept per project for the approver.")
 
-(defun session-command-allowed-p (argv &optional (table *session-allowed-commands*))
-  "Return true when ARGV's normalized approval key has been allowed for the current session."
-  (and (hash-table-p table)
-       (consp argv)
-       (not (null (gethash (command-approval-key argv) table)))))
+(defun user-requests-key (cwd)
+  "Return the *USER-REQUESTS* key for project directory CWD."
+  (string-right-trim "/" (or cwd "")))
 
-(defun remember-session-command (argv &optional (table *session-allowed-commands*))
-  "Record ARGV's normalized approval key in TABLE for the remainder of the session."
-  (when (and (hash-table-p table) (consp argv))
-    (let ((key (command-approval-key argv)))
-      (setf (gethash key table) t)
-      key)))
+(defun record-user-request (cwd text &key (max-chars 500))
+  "Record user request TEXT, as it arrived from a front end, for the project at CWD.
+TEXT is truncated to MAX-CHARS; blank text is ignored."
+  (let ((trimmed (string-trim '(#\Space #\Tab #\Newline #\Return) (or text ""))))
+    (when (plusp (length trimmed))
+      (let ((entry (if (> (length trimmed) max-chars)
+                       (format nil "~a..." (subseq trimmed 0 (- max-chars 3)))
+                       trimmed))
+            (key (user-requests-key cwd)))
+        (bt:with-lock-held (*user-requests-lock*)
+          (let ((list (cons entry (gethash key *user-requests*))))
+            (setf (gethash key *user-requests*)
+                  (subseq list 0 (min (length list) *user-request-limit*)))))
+        entry))))
+
+(defun recent-user-requests (cwd &optional (limit 5))
+  "Return up to LIMIT recent user requests of every session in the project at CWD, oldest first."
+  (let ((list (bt:with-lock-held (*user-requests-lock*)
+                (gethash (user-requests-key cwd) *user-requests*))))
+    (reverse (subseq list 0 (min limit (length list))))))
+
+(defun read-user-instructions (&optional (max-chars 10000))
+  "Read bounded ~/.config/cl-ag/AGENTS.md for the approver, or return NIL.
+A project's AGENTS.md is never read here, so repository text cannot widen what the approver allows."
+  (let ((path (uiop:subpathname (user-homedir-pathname) ".config/cl-ag/AGENTS.md")))
+    (when (probe-file path)
+      (handler-case
+          (let ((text (uiop:read-file-string path)))
+            (if (> (length text) max-chars)
+                (format nil "~a~%[AGENTS.md truncated]" (subseq text 0 max-chars))
+                text))
+        (error () nil)))))
 
 (defclass base-approver () ()
-  (:documentation "Abstract base class for higher-risk command auto-approvers."))
+  (:documentation "Abstract base class for site approvers."))
 
 (defclass mock-approver (base-approver)
   ((handler :initarg :handler :reader mock-approver-handler))
   (:documentation "Deterministic offline approver calling HANDLER with each request plist."))
 
 (defgeneric evaluate-approval (approver request)
-  (:documentation "Evaluate higher-risk command REQUEST plist and return an approval plist
-containing :DECISION (:APPROVE, :ASK-HUMAN, or :DENY), :CONFIDENCE, :REASON, and :DIGEST."))
+  (:documentation "Judge REQUEST plist (:ARGV :CWD :TASK :RECENT-TASKS :USER-INSTRUCTIONS
+:REPO-SUMMARY :DIGEST) and return a plist with :DECISION (:APPROVE or :DENY), :CONFIDENCE,
+:REASON and :DIGEST. Anything but :APPROVE with the request's digest denies."))
 
 (defmethod evaluate-approval ((approver mock-approver) request)
   "Invoke the deterministic mock handler and ensure :DIGEST is preserved."
@@ -94,96 +96,45 @@ containing :DECISION (:APPROVE, :ASK-HUMAN, or :DENY), :CONFIDENCE, :REASON, and
   (when *audit-log-fn*
     (funcall *audit-log-fn* record)))
 
-(defun human-may-be-asked-p ()
-  "Return true when *HUMAN-APPROVAL-FN* may prompt. Auto mode never asks a human, so the auto-approver alone decides escalations."
-  (and *human-approval-fn* (not (auto-permission-mode-p))))
+(defun approver-request (argv cwd &key repo-summary)
+  "Build the approver request plist for ARGV in CWD from controller-held state only."
+  (let ((recent (recent-user-requests cwd)))
+    (list :argv argv :cwd cwd
+          :task (or (first (last recent)) "")
+          :recent-tasks recent
+          :user-instructions (read-user-instructions)
+          :repo-summary (or repo-summary "")
+          :digest (request-digest argv cwd repo-summary))))
 
-(defun authorize-command (argv cwd &key repo-summary (task *current-task*)
-                                        (recent-tasks *recent-user-tasks*)
-                                        (project-instructions nil project-instructions-p)
-                                        (approver *approver*)
-                                        (read-only (or *read-only-mode* fs:*read-only-p*)))
-  "Run ARGV through the 4-tier gate (hard deny, auto-allow, auto-approver, human prompt).
-Returns (VALUES ALLOWED-P OUTCOME-PLIST) and records an audit entry."
+(defun judge-host-request (argv cwd &key repo-summary (approver *approver*))
+  "Judge ARGV run in CWD under the shared mode and return (VALUES ALLOWED-P AUDIT-RECORD).
+Bypass allows without checks. Auto applies the fixed denies, then APPROVER, which must
+approve with the request digest; with no approver the call is denied."
   (let ((digest (request-digest argv cwd repo-summary)))
-    (multiple-value-bind (tier reason) (classify-command argv :read-only read-only :cwd cwd)
-      (labels ((finish (allowed decision detail &optional confidence)
-               "Emit audit metadata and return (VALUES ALLOWED PLIST)."
-               (let ((record (list :timestamp (iso-timestamp)
-                                   :argv argv
-                                   :cwd cwd
-                                   :tier tier
-                                   :decision decision
-                                   :allowed allowed
-                                   :reason detail
-                                   :confidence confidence
-                                   :digest digest)))
-                 (emit-audit-record record)
-                 (values allowed record)))
-             (ask-human (title detail &optional confidence)
-               "Prompt *HUMAN-APPROVAL-FN* and record session allow when :ALLOW-ALWAYS is returned."
-               (let ((outcome (funcall *human-approval-fn* title detail
-                                       :argv argv :cwd cwd :reason detail)))
-                 (cond
-                   ((eq outcome :allow-always)
-                    (remember-session-command argv)
-                    (finish t :human-approved-always
-                            (format nil "~a (allowed for session: ~a)." detail (command-approval-key argv))
-                            confidence))
-                   (outcome
-                    (finish t :human-approved detail confidence))
-                   (t
-                    (finish nil :human-denied detail confidence))))))
-        (ecase (effective-authorization-tier tier read-only)
-          (:deny
-           (finish nil :deny reason))
-          (:allow
-           (finish t :allow reason))
-          (:bypass
-           (finish t :bypass-approved "Bypass permissions mode allows this command without a prompt."))
-          (:auto-approve
-           (if (session-command-allowed-p argv)
-               (finish t :session-allowed
-                       (format nil "Allowed for session (~a)." (command-approval-key argv)))
-               (let* ((instructions (if project-instructions-p
-                                        project-instructions
-                                        (read-project-instructions cwd)))
-                      (req (list :argv argv :cwd cwd :task task
-                                 :recent-tasks recent-tasks
-                                 :project-instructions instructions
-                                 :repo-summary repo-summary :digest digest))
-                      (verdict (if approver
-                                   (evaluate-approval approver req)
-                                   (list :decision :ask-human :confidence 0.0 :digest digest
-                                         :reason "No auto-approver configured; escalating to human.")))
-                      (decision (getf verdict :decision))
-                      (verdict-digest (getf verdict :digest))
-                      (detail (or (getf verdict :reason) reason))
-                      (confidence (getf verdict :confidence)))
-                 (cond
-                   ((and (eq decision :approve) (equal verdict-digest digest))
-                    (finish t :auto-approved detail confidence))
-                   ((eq decision :deny)
-                    (finish nil :auto-denied detail confidence))
-                   ((human-may-be-asked-p)
-                    (ask-human (format nil "Run ~a" (first argv))
-                               (format nil "~{~a~^ ~}~%Directory: ~a~%Reason: ~a" argv cwd detail)
-                               confidence))
-                   (t
-                    (finish nil :escalated-denied
-                            (format nil "~a (no interactive approval handler)." detail)
-                            confidence))))))
-          (:ask-human
-           (cond
-             ((session-command-allowed-p argv)
-              (finish t :session-allowed
-                      (format nil "Allowed for session (~a)." (command-approval-key argv))))
-             ((human-may-be-asked-p)
-              (ask-human (format nil "Confirm ~a" (first argv))
-                         (format nil "~{~a~^ ~}~%Directory: ~a~%Reason: ~a" argv cwd reason)))
-             (t
-              (finish nil :escalated-denied
-                      (format nil "~a (no interactive approval handler)." reason))))))))))
+    (flet ((finish (allowed decision reason &optional confidence)
+             "Emit and return the audit record for this decision."
+             (let ((record (list :timestamp (iso-timestamp) :argv argv :cwd cwd
+                                 :mode *permission-mode* :decision decision :allowed allowed
+                                 :reason reason :confidence confidence :digest digest)))
+               (emit-audit-record record)
+               (values allowed record))))
+      (let ((denied (unless (bypass-permissions-p) (fixed-deny-reason argv cwd))))
+        (cond
+          ((bypass-permissions-p)
+           (finish t :bypass "Bypass permissions mode runs host calls unchecked."))
+          (denied
+           (finish nil :deny denied))
+          ((null approver)
+           (finish nil :no-approver "No approver configured; auto mode denies host calls."))
+          (t
+           (let* ((verdict (evaluate-approval approver
+                                              (approver-request argv cwd :repo-summary repo-summary)))
+                  (reason (or (getf verdict :reason) "Approver gave no reason."))
+                  (confidence (getf verdict :confidence)))
+             (if (and (eq (getf verdict :decision) :approve)
+                      (equal (getf verdict :digest) digest))
+                 (finish t :approved reason confidence)
+                 (finish nil :approver-denied reason confidence)))))))))
 
 (defparameter *mcp-read-only-name-scanner*
   (re:create-scanner
@@ -196,78 +147,14 @@ Returns (VALUES ALLOWED-P OUTCOME-PLIST) and records an audit entry."
   (and (stringp tool-name)
        (not (null (re:scan *mcp-read-only-name-scanner* tool-name)))))
 
-(defun authorize-mcp-call (server-name tool-name arguments &key (cwd (fs:cwd))
-                                                               (task *current-task*)
-                                                               (recent-tasks *recent-user-tasks*)
-                                                               (approver *approver*))
-  "Authorize an MCP tool invocation, auto-allowing read-only tool names and gating
-mutating MCP calls through session grants, the auto-approver, or *HUMAN-APPROVAL-FN*."
-  (let* ((key (format nil "mcp ~a/~a" server-name tool-name))
-         (args-json (if arguments (json:stringify arguments) "{}"))
-         (argv (list "mcp" server-name tool-name args-json))
-         (digest (request-digest argv cwd)))
-    (flet ((finish (allowed decision detail &optional confidence)
-             "Emit audit metadata and return (VALUES ALLOWED RECORD)."
-             (let ((record (list :timestamp (iso-timestamp)
-                                 :argv argv
-                                 :cwd cwd
-                                 :tier (if (mcp-read-only-tool-name-p tool-name) :allow :auto-approve)
-                                 :decision decision
-                                 :allowed allowed
-                                 :reason detail
-                                 :confidence confidence
-                                 :digest digest)))
-               (emit-audit-record record)
-               (values allowed record))))
-      (cond
-        ((or *read-only-mode* fs:*read-only-p*)
-         (if (mcp-read-only-tool-name-p tool-name)
-             (finish t :allow "Read-only MCP query tool.")
-             (finish nil :deny "Plan mode is active (read-only); mutating MCP tool calls are blocked.")))
-        ((mcp-read-only-tool-name-p tool-name)
-         (finish t :allow "Read-only MCP query tool."))
-        ((bypass-permissions-active-p)
-         (finish t :bypass-approved "Bypass permissions mode allows this MCP call without a prompt."))
-        ((and (hash-table-p *session-allowed-commands*)
-              (gethash key *session-allowed-commands*))
-         (finish t :session-allowed (format nil "Allowed for session (~a)." key)))
-        (t
-         (let* ((instructions (read-project-instructions cwd))
-                (req (list :argv argv :cwd cwd :task task
-                           :recent-tasks recent-tasks
-                           :project-instructions instructions
-                           :repo-summary "" :digest digest))
-                (verdict (if approver
-                             (evaluate-approval approver req)
-                             (list :decision :ask-human :confidence 0.0 :digest digest
-                                   :reason "No auto-approver configured for mutating MCP call.")))
-                (decision (getf verdict :decision))
-                (verdict-digest (getf verdict :digest))
-                (detail (or (getf verdict :reason) "Mutating MCP tool call requires approval."))
-                (confidence (getf verdict :confidence)))
-           (cond
-             ((and (eq decision :approve) (equal verdict-digest digest))
-              (finish t :auto-approved detail confidence))
-             ((eq decision :deny)
-              (finish nil :auto-denied detail confidence))
-             ((human-may-be-asked-p)
-              (let ((outcome (funcall *human-approval-fn*
-                                      (format nil "MCP ~a/~a" server-name tool-name)
-                                      (format nil "Server: ~a~%Tool: ~a~%Arguments: ~a~%Reason: ~a"
-                                              server-name tool-name args-json detail)
-                                      :argv argv :cwd cwd :reason detail)))
-                (cond
-                  ((eq outcome :allow-always)
-                   (when (hash-table-p *session-allowed-commands*)
-                     (setf (gethash key *session-allowed-commands*) t))
-                   (finish t :human-approved-always
-                           (format nil "~a (allowed for session: ~a)." detail key)
-                           confidence))
-                  (outcome
-                   (finish t :human-approved detail confidence))
-                  (t
-                   (finish nil :human-denied detail confidence)))))
-             (t
-              (finish nil :escalated-denied
-                      (format nil "~a (no interactive approval handler)." detail)
-                      confidence)))))))))
+(defun authorize-mcp-call (server-name tool-name arguments &key (cwd (fs:cwd)) (approver *approver*))
+  "Authorize an MCP tool call and return (VALUES ALLOWED-P AUDIT-RECORD).
+Read-only tool names are allowed; a mutating call is judged like a host-exit call."
+  (let ((argv (list "mcp" server-name tool-name (if arguments (json:stringify arguments) "{}"))))
+    (if (mcp-read-only-tool-name-p tool-name)
+        (let ((record (list :timestamp (iso-timestamp) :argv argv :cwd cwd :mode *permission-mode*
+                            :decision :allow :allowed t :reason "Read-only MCP query tool."
+                            :digest (request-digest argv cwd))))
+          (emit-audit-record record)
+          (values t record))
+        (judge-host-request argv cwd :approver approver))))

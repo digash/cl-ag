@@ -69,6 +69,8 @@
   "Convert internal conversation MESSAGE plist into one or more Responses API input items."
   (let ((role (getf message :role)))
     (cond
+      ((eq role :summary)
+       (list (json-object "role" "user" "content" (or (getf message :content) ""))))
       ((eq role :user)
        (let ((content (getf message :content))
              (images (getf message :images)))
@@ -415,7 +417,7 @@ Retries only transient failures before any text or thought delta has been emitte
          (blocks (anthropic-content message))
          (content
            (ecase role
-             (:user blocks)
+             ((:user :summary) blocks)
              (:assistant
               (append blocks
                       (loop for call in (getf message :tool-calls)

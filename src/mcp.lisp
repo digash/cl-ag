@@ -82,6 +82,14 @@
   (let ((status (ignore-errors (uiop:symbol-call '#:dexador '#:response-status condition))))
     (when (integerp status) status)))
 
+(defun mcp-bearer-token (url)
+  "Return the gateway key for an MCP server at URL only when URL's host is the gateway host,
+so the key never reaches any other server; otherwise NIL."
+  (let ((gateway-host (and *gateway-base-url* (uri:uri-host (uri:uri *gateway-base-url*))))
+        (host (uri:uri-host (uri:uri url))))
+    (when (and gateway-host host (string-equal gateway-host host))
+      (uiop:getenvp *gateway-key-variable*))))
+
 (defun mcp-rpc (manager server method &key params notification (allow-reinit t))
   "Send one Streamable HTTP JSON-RPC 2.0 request or notification to MCP SERVER.
 Automatically re-initializes and retries once on HTTP 404 when a session id has expired."
@@ -121,7 +129,7 @@ Automatically re-initializes and retries once on HTTP 404 when a session id has 
           (multiple-value-bind (body status resp-headers)
               (http-post-json (mcp-server-url server) payload
                               :headers headers
-                              :bearer-token (uiop:getenvp *gateway-key-variable*)
+                              :bearer-token (mcp-bearer-token (mcp-server-url server))
                               :read-timeout 60)
             (let ((sid (extract-header-ci resp-headers "mcp-session-id")))
               (when (and sid (plusp (length sid)))

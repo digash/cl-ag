@@ -17,7 +17,6 @@
   (parent-id nil)
   (cwd "" :type string)
   (model *default-model* :type string)
-  (mode "normal" :type string)
   (reasoning-effort *default-reasoning-effort* :type string)
   (title "" :type string)
   (system-prompt "" :type string)
@@ -30,7 +29,6 @@
   (cached-tokens 0 :type integer)
   (cost-usd 0.0d0 :type real)
   (last-input-tokens 0 :type integer)
-  (allowed-commands (make-hash-table :test #'equal) :type hash-table)
   (worker-client nil)
   (created-at (iso-timestamp) :type string)
   (updated-at (iso-timestamp) :type string))
@@ -80,18 +78,17 @@
   (format nil "sess-~d-~d-~36r"
           (get-universal-time) (posix:getpid) (random (expt 36 6) (make-random-state t))))
 
-(defun make-session (&key cwd (model *default-model*) (mode "normal")
+(defun make-session (&key cwd (model *default-model*)
                           (reasoning-effort *default-reasoning-effort*) (title "")
                           (system-prompt "") (system-prompt-mode "append")
                           (autocompact-p t) parent-id id)
-  "Create a new AGENT-SESSION rooted at CWD with MODEL, MODE, and REASONING-EFFORT."
+  "Create a new AGENT-SESSION rooted at CWD with MODEL and REASONING-EFFORT."
   (let ((now (iso-timestamp)))
     (make-agent-session
      :id (or id (generate-session-id))
      :parent-id parent-id
      :cwd (normalize-cwd-path (or cwd (fs:cwd)))
      :model model
-     :mode mode
      :reasoning-effort (if (valid-reasoning-effort-p reasoning-effort)
                            (string-downcase reasoning-effort)
                            *default-reasoning-effort*)
@@ -177,7 +174,6 @@
                          :parent-id (session-parent-id session)
                          :cwd (session-cwd session)
                          :model (session-model session)
-                         :mode (session-mode session)
                          :reasoning-effort (session-reasoning-effort session)
                          :title (session-title session)
                          :system-prompt (session-system-prompt session)
@@ -221,7 +217,6 @@
      :parent-id (getf data :parent-id)
      :cwd (normalize-cwd-path (or (getf data :cwd) ""))
      :model (or (getf data :model) *default-model*)
-     :mode (or (getf data :mode) "normal")
      :reasoning-effort (if (valid-reasoning-effort-p effort)
                            (string-downcase effort)
                            *default-reasoning-effort*)
@@ -256,7 +251,6 @@ When SAVE is true, persist the forked session immediately."
                                                cwd
                                                (session-cwd source)))
                   :model (session-model source)
-                  :mode (session-mode source)
                   :reasoning-effort (session-reasoning-effort source)
                   :title (session-title source)
                   :system-prompt (session-system-prompt source)
@@ -392,8 +386,15 @@ When CWD is non-empty, keep only sessions matching the normalized directory."
       (and (plusp (length body))
            (not (null (search body container)))))))
 
-(defun build-system-prompt (cwd &key read-only extra-system (system-mode "append"))
-  "Assemble the system prompt from user/project AGENTS.md, APPEND_SYSTEM.md, skills, and client systemPrompt."
+(defparameter *runtime-description*
+  "You are cl-ag, a programmer working in a long-running SBCL image shared by every session on this project, models over ACP and humans over Sly alike. Its functions, packages and state persist between calls and are visible to the others.
+Tools: read, write, edit, ls, find and grep for files; lisp evaluates forms in the image, with a timeout of up to 86400 seconds; mcp_search and mcp_call reach configured MCP servers.
+There is no shell. Lisp has files, pipes, processes and the network. For host programs that need credentials or host state, such as git push or guix build, call (host-exit '(\"git\" \"push\")) from lisp with an argv list; shells are refused and the call may be denied.
+A tool result may end with a usage line: turn, context used against the window, tokens, cost and elapsed minutes."
+  "Short runtime description that opens the system prompt.")
+
+(defun build-system-prompt (cwd &key extra-system (system-mode "append"))
+  "Assemble the system prompt from the runtime description, user/project AGENTS.md, APPEND_SYSTEM.md, skills, and client systemPrompt."
   (let* ((home (or (posix:getenv "HOME") ""))
          (global-agents (read-optional-text (format nil "~a/.config/cl-ag/AGENTS.md" home)))
          (append-sys (read-optional-text (format nil "~a/.config/cl-ag/APPEND_SYSTEM.md" home)))
@@ -401,15 +402,9 @@ When CWD is non-empty, keep only sessions matching the normalized directory."
          (skills (load-available-skills cwd))
          (trimmed-extra (string-trim '(#\Space #\Tab #\Newline #\Return) (or extra-system ""))))
     (if (and (string-equal system-mode "replace") (plusp (length trimmed-extra)))
+        (format nil "~a~%" trimmed-extra)
         (with-output-to-string (out)
-          (format out "~a~%" trimmed-extra)
-          (when read-only
-            (format out "~%[PLAN MODE ACTIVE] Read-only: writes, edits, and mutating commands are blocked.~%")))
-        (with-output-to-string (out)
-          (format out "You are cl-ag, a Common Lisp coding assistant in SBCL. Working directory: ~a~%" cwd)
-          (format out "Use structured tools for files/search/git/run/MCP (direct argv, no shell); use lisp for custom computation and invoke for scoped sub-agents.~%")
-          (when read-only
-            (format out "~%[PLAN MODE ACTIVE] Read-only: writes, edits, and mutating commands are blocked.~%"))
+          (format out "~a~%Working directory: ~a~%" *runtime-description* cwd)
           (when (and append-sys (not (section-body-present-p append-sys project-agents)))
             (format out "~%~a~%" append-sys))
           (when global-agents
@@ -618,7 +613,7 @@ Cost:     $~,4f"
             (session-id session)
             (session-model session)
             (session-reasoning-effort session)
-            (session-mode session)
+            *permission-mode*
             (length (session-messages session))
             used window pct
             in-tok cached-tok out-tok thought-tok total
@@ -678,10 +673,9 @@ Cost:     $~,4f"
                       model count in-tok out-tok (+ in-tok out-tok) mcost))))))))
 
 (defun compacted-summary-message-p (message)
-  "Return true when MESSAGE is an already-compacted session summary user entry."
-  (and (eq (getf message :role) :user)
-       (uiop:string-prefix-p "[Compacted session summary]"
-                             (or (getf message :content) ""))))
+  "Return true when MESSAGE is a compacted session summary, stored with role :SUMMARY so that
+derived text never counts as a user request."
+  (eq (getf message :role) :summary))
 
 (defun compaction-older-reducible-p (messages split)
   "Return true when splitting MESSAGES at SPLIT leaves non-trivial history in OLDER."
@@ -734,6 +728,8 @@ Never returns an OLDER slice containing only an existing compacted summary."
         (case role
           (:user
            (format out "USER: ~a~%~%" content))
+          (:summary
+           (format out "EARLIER SUMMARY: ~a~%~%" content))
           (:assistant
            (when (plusp (length content))
              (format out "ASSISTANT: ~a~%~%" content))
@@ -766,7 +762,7 @@ Returns (VALUES COMPACTED-P SUMMARY-OR-REASON)."
                                    :system "You produce dense, factual engineering session summaries."))
                (summary (string-trim '(#\Space #\Tab #\Newline) (llm-response-text resp))))
           (setf (session-messages session)
-                (cons (list :role :user
+                (cons (list :role :summary
                             :content (format nil "[Compacted session summary]~%~a" summary))
                       recent))
           (setf (session-last-input-tokens session)
@@ -785,29 +781,6 @@ Returns (VALUES COMPACTED-P SUMMARY-OR-REASON)."
                                :format-arguments (list (hook-effect-payload eff))))
         (:add-messages
          (setf next (append next (hook-effect-payload eff))))))))
-
-(defun recent-user-turn-texts (session task &optional (limit 5) (max-chars 500))
-  "Return up to LIMIT recent user turn strings from SESSION plus TASK for approver context."
-  (let ((texts nil))
-    (when session
-      (dolist (msg (session-messages session))
-        (when (eq (getf msg :role) :user)
-          (let ((content (string-trim '(#\Space #\Tab #\Newline) (or (getf msg :content) ""))))
-            (when (plusp (length content))
-              (push (if (> (length content) max-chars)
-                        (format nil "~a..." (subseq content 0 (- max-chars 3)))
-                        content)
-                    texts))))))
-    (let ((cur (string-trim '(#\Space #\Tab #\Newline) (or task ""))))
-      (when (plusp (length cur))
-        (push (if (> (length cur) max-chars)
-                  (format nil "~a..." (subseq cur 0 (- max-chars 3)))
-                  cur)
-              texts)))
-    (let ((ordered (nreverse texts)))
-      (if (> (length ordered) limit)
-          (subseq ordered (- (length ordered) limit))
-          ordered))))
 
 (defun complete-interrupted-tool-results (messages)
   "Fill unanswered calls before the next turn without executing tools or replacing results."
@@ -841,11 +814,9 @@ Returns (VALUES COMPACTED-P SUMMARY-OR-REASON)."
   "Run the Jaz-inspired Common Lisp agent loop for TASK and return the final result value.
 Propagates dynamic scopes, hooks, and recursion depth across nested invocations."
   (let* ((active-cwd (or cwd (and session (session-cwd session)) *session-cwd* (fs:cwd)))
-         (read-only (or *read-only-mode*
-                        (and session (string= (session-mode session) "plan"))))
          (model-id (if session (session-model session) *default-model*))
          (active-llm (or llm *llm-backend* (session-backend session)))
-         (active-tools (or tools (default-tools :read-only read-only)))
+         (active-tools (or tools (default-tools)))
          (extra-hooks (append hooks
                               (when return-type
                                 (list (make-instance 'return-type-hook
@@ -853,11 +824,6 @@ Propagates dynamic scopes, hooks, and recursion depth across nested invocations.
                                                      :parser return-parser)))))
          (*invoke-depth* (1+ *invoke-depth*))
          (*session-cwd* active-cwd)
-         (*current-task* task)
-         (*recent-user-tasks* (recent-user-turn-texts session task))
-         (*read-only-mode* read-only)
-         (*permission-mode* (if session (session-mode session) *permission-mode*))
-         (fs:*read-only-p* read-only)
          (*active-hooks* (append extra-hooks *active-hooks*)))
     (dispatch-hooks :invoke :enter (list :task task :cwd active-cwd))
     (let ((supplied (find :supply-result
@@ -868,7 +834,6 @@ Propagates dynamic scopes, hooks, and recursion depth across nested invocations.
           (dispatch-hooks :invoke :exit (list :task task :status :completed :result val))
           (return-from invoke val))))
     (let* ((system (build-system-prompt active-cwd
-                                        :read-only read-only
                                         :extra-system (and session (session-system-prompt session))
                                         :system-mode (or (and session (session-system-prompt-mode session))
                                                          "append")))
