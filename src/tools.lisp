@@ -5,6 +5,10 @@
 (defvar *session-cwd* nil
   "Working directory for relative tool paths in the active session.")
 
+(defvar *session-id* nil
+  "Id of the session whose tools run, sent with each evaluation so (CONTEXT) in the image finds
+that session's context.")
+
 (defstruct (tool-spec (:conc-name tool-spec-))
   "Single canonical definition for a structured model-callable tool."
   (name "" :type string)
@@ -41,16 +45,6 @@
        (format nil "~a/~a" (string-right-trim "/" *session-cwd*) raw))
       (t raw))))
 
-(defun format-lines-limited (lines limit)
-  "Render at most LIMIT result LINES with an explicit truncation notice."
-  (if lines
-      (let* ((shown (subseq lines 0 (min limit (length lines))))
-             (tail (if (> (length lines) limit)
-                       (format nil "[Results limited to ~d rows; narrow the query or raise limit.]~%" limit)
-                       "")))
-        (format nil "~{~a~%~}~a" shown tail))
-      "No results."))
-
 (defun wrap-tool-text (prefix text &key ok images diff)
   "Truncate TEXT to UTF-8 limits and return a normalized tool execution plist."
   (multiple-value-bind (inline truncated spill)
@@ -65,8 +59,22 @@
             :truncated truncated
             :full-output-path spill))))
 
+(defun image-file-tool (name args)
+  "Run file tool NAME in the project's image through DISPATCH-TOOL, with ARGS' path resolved
+against *SESSION-CWD*, and return a tool result plist."
+  (let ((request (alexandria:copy-hash-table args)))
+    (setf (gethash "path" request) (resolve-tool-path (gethash "path" args)))
+    (multiple-value-bind (text ok images diff)
+        (worker-tool (ensure-worker-client (or *session-cwd* (fs:cwd))) name request)
+      (list :ok ok :text text :images images :diff diff :path (gethash "path" request)))))
+
+(defun display-file-text (path)
+  "Return the text of PATH for the ACP diff view, or NIL when it cannot be read."
+  (when (probe-file path)
+    (ignore-errors (uiop:read-file-string path))))
+
 (defun make-file-tool-specs ()
-  "Build structured read, write, edit, ls, find, and grep tools backed by :cl-ag-fs helpers."
+  "Build the structured read, write, edit, ls, find, and grep tools, which run in the image."
   (list
    (make-tool-spec
     :name "read"
@@ -78,23 +86,7 @@
                        "limit" (schema-prop "integer" "Max lines." "minimum" 1 "maximum" 10000)
                        "image" (schema-prop "boolean" "Read image file."))
                  '("path"))
-    :handler (lambda (args)
-               (let ((path (resolve-tool-path (gethash "path" args)))
-                     (offset (or (gethash "offset" args) 1))
-                     (limit (or (gethash "limit" args) 2000))
-                     (image (gethash "image" args)))
-                 (if image
-                     (let ((img (fs:read-image path)))
-                       (list :ok t
-                             :text (format nil "#<IMAGE ~a ~d bytes ~a>"
-                                           (getf (rest img) :mime-type)
-                                           (getf (rest img) :bytes)
-                                           (getf (rest img) :path))
-                             :images (list (list :mime-type (getf (rest img) :mime-type)
-                                                 :data (getf (rest img) :data)))))
-                     (wrap-tool-text "cl-ag-read"
-                                     (fs:read-file path :offset offset :limit limit)
-                                     :ok t)))))
+    :handler (lambda (args) (image-file-tool "read" args)))
    (make-tool-spec
     :name "write"
     :kind "edit"
@@ -104,16 +96,13 @@
                        "content" (schema-prop "string" "UTF-8 content."))
                  '("path" "content"))
     :handler (lambda (args)
-               (let* ((path (resolve-tool-path (gethash "path" args)))
-                      (content (gethash "content" args))
-                      (old-text (when (probe-file path)
-                                  (ignore-errors (uiop:read-file-string path)))))
-                 (fs:write-file path content)
-                 (list :ok t
-                       :text (format nil "Wrote ~a." path)
-                       :diff-items (list (list :path path
-                                               :old-text old-text
-                                               :new-text content))))))
+               (let* ((old-text (display-file-text (resolve-tool-path (gethash "path" args))))
+                      (res (image-file-tool "write" args)))
+                 (append res
+                         (when (getf res :ok)
+                           (list :diff-items (list (list :path (getf res :path)
+                                                         :old-text old-text
+                                                         :new-text (gethash "content" args)))))))))
    (make-tool-spec
     :name "edit"
     :kind "edit"
@@ -129,20 +118,12 @@
                                          '("oldText" "newText"))))
                  '("path" "edits"))
     :handler (lambda (args)
-               (let* ((path (resolve-tool-path (gethash "path" args)))
-                      (old-text (when (probe-file path)
-                                  (ignore-errors (uiop:read-file-string path))))
-                      (edits-vec (gethash "edits" args))
-                      (pairs (loop for item across edits-vec
-                                   collect (cons (gethash "oldText" item)
-                                                 (gethash "newText" item))))
-                      (res (fs:edit-file* path pairs))
-                      (diff (getf res :diff))
-                      (new-text (when (probe-file path)
-                                  (ignore-errors (uiop:read-file-string path)))))
-                 (append (wrap-tool-text "cl-ag-edit" diff :ok t :diff diff)
+               (let* ((old-text (display-file-text (resolve-tool-path (gethash "path" args))))
+                      (res (image-file-tool "edit" args))
+                      (new-text (and (getf res :ok) (display-file-text (getf res :path)))))
+                 (append res
                          (when (stringp new-text)
-                           (list :diff-items (list (list :path path
+                           (list :diff-items (list (list :path (getf res :path)
                                                          :old-text old-text
                                                          :new-text new-text))))))))
    (make-tool-spec
@@ -153,13 +134,7 @@
                  (list "path" (schema-prop "string" "Directory (default cwd).")
                        "hidden" (schema-prop "boolean" "Include dotfiles.")
                        "limit" (schema-prop "integer" "Max entries." "minimum" 1 "maximum" 10000)))
-    :handler (lambda (args)
-               (let* ((path (resolve-tool-path (gethash "path" args)))
-                      (hidden (gethash "hidden" args))
-                      (limit (or (gethash "limit" args) 500)))
-                 (wrap-tool-text "cl-ag-ls"
-                                 (format-lines-limited (fs:ls path :all hidden) limit)
-                                 :ok t))))
+    :handler (lambda (args) (image-file-tool "ls" args)))
    (make-tool-spec
     :name "find"
     :kind "search"
@@ -171,18 +146,7 @@
                        "maxDepth" (schema-prop "integer" "Max depth." "minimum" 0)
                        "limit" (schema-prop "integer" "Max rows." "minimum" 1 "maximum" 10000))
                  '("pattern"))
-    :handler (lambda (args)
-               (let* ((path (resolve-tool-path (gethash "path" args)))
-                      (pattern (gethash "pattern" args))
-                      (hidden (gethash "hidden" args))
-                      (max-depth (gethash "maxDepth" args))
-                      (limit (or (gethash "limit" args) 500)))
-                 (wrap-tool-text "cl-ag-find"
-                                 (format-lines-limited
-                                  (fs:find-files path :name pattern :hidden hidden
-                                                      :max-depth max-depth :limit (1+ limit))
-                                  limit)
-                                 :ok t))))
+    :handler (lambda (args) (image-file-tool "find" args)))
    (make-tool-spec
     :name "grep"
     :kind "search"
@@ -197,20 +161,19 @@
                        "limit" (schema-prop "integer" "Max matches." "minimum" 1 "maximum" 10000)
                        "hidden" (schema-prop "boolean" "Include hidden."))
                  '("pattern"))
-    :handler (lambda (args)
-               (let* ((path (resolve-tool-path (gethash "path" args)))
-                      (limit (or (gethash "limit" args) 200)))
-                 (wrap-tool-text "cl-ag-grep"
-                                 (format-lines-limited
-                                  (fs:grep (gethash "pattern" args) path
-                                           :glob (gethash "glob" args)
-                                           :fixed (gethash "literal" args)
-                                           :ignore-case (gethash "ignoreCase" args)
-                                           :context (or (gethash "context" args) 0)
-                                           :limit (1+ limit)
-                                           :hidden (gethash "hidden" args))
-                                  limit)
-                                 :ok t))))))
+    :handler (lambda (args) (image-file-tool "grep" args)))))
+
+(defun authorized-mcp-call (server tool arguments cwd)
+  "Call TOOL on configured MCP SERVER with ARGUMENTS once AUTHORIZE-MCP-CALL allows it for CWD,
+signalling POLICY-DENIED otherwise, and return the MCP result."
+  (unless *mcp-manager*
+    (setf *mcp-manager* (load-mcp-config)))
+  (multiple-value-bind (allowed audit) (authorize-mcp-call server tool arguments :cwd cwd)
+    (unless allowed
+      (error 'policy-denied
+             :format-control "MCP call blocked (~a): ~a"
+             :format-arguments (list (getf audit :decision) (getf audit :reason)))))
+  (mcp-call-tool *mcp-manager* server tool arguments))
 
 (defun make-system-tool-specs ()
   "Build the lisp evaluation tool and the MCP tools."
@@ -230,7 +193,8 @@
                      (worker-eval client
                                   (gethash "code" args)
                                   :timeout (or (gethash "timeout" args) 60)
-                                  :reset (gethash "reset" args))
+                                  :reset (gethash "reset" args)
+                                  :session *session-id*)
                    (list :ok ok :text text :images images :diff diff)))))
    (make-tool-spec
     :name "mcp_search"
@@ -271,21 +235,12 @@
                        "arguments" (json-object "type" "object" "description" "JSON arguments."))
                  '("server" "tool"))
     :handler (lambda (args)
-               (unless *mcp-manager*
-                 (setf *mcp-manager* (load-mcp-config)))
-               (let ((server (gethash "server" args))
-                     (tool (gethash "tool" args))
-                     (tool-args (gethash "arguments" args)))
-                 (multiple-value-bind (allowed audit)
-                     (authorize-mcp-call server tool tool-args :cwd (or *session-cwd* (fs:cwd)))
-                   (unless allowed
-                     (error 'policy-denied
-                            :format-control "MCP call blocked (~a): ~a"
-                            :format-arguments (list (getf audit :decision) (getf audit :reason)))))
-                 (let* ((res (mcp-call-tool *mcp-manager* server tool tool-args))
-                        (is-err (and (hash-table-p res) (gethash "isError" res)))
-                        (rendered (if (hash-table-p res) (json:stringify res) (princ-to-string res))))
-                   (wrap-tool-text "cl-ag-mcp" rendered :ok (not is-err))))))))
+               (let* ((res (authorized-mcp-call (gethash "server" args) (gethash "tool" args)
+                                                (gethash "arguments" args)
+                                                (or *session-cwd* (fs:cwd))))
+                      (is-err (and (hash-table-p res) (gethash "isError" res)))
+                      (rendered (if (hash-table-p res) (json:stringify res) (princ-to-string res))))
+                 (wrap-tool-text "cl-ag-mcp" rendered :ok (not is-err)))))))
 
 (defun default-tools ()
   "Return the active TOOL-SPEC list: *TOOL-SCOPE* when set, else the nine standard tools,

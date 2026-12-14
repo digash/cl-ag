@@ -12,7 +12,9 @@
   "Supported reasoning effort levels as (VALUE NAME DESCRIPTION) triples.")
 
 (defstruct (agent-session (:conc-name session-))
-  "Persistent conversation state shared across turns in CLI or ACP mode."
+  "Persistent conversation state shared across turns in CLI or ACP mode. IMAGE-CONTEXT holds the
+serialized messages last stored as this session's context in the image, so an edit made there
+can be told apart."
   (id "" :type string)
   (parent-id nil)
   (cwd "" :type string)
@@ -29,7 +31,7 @@
   (cached-tokens 0 :type integer)
   (cost-usd 0.0d0 :type real)
   (last-input-tokens 0 :type integer)
-  (worker-client nil)
+  (image-context nil :type list)
   (created-at (iso-timestamp) :type string)
   (updated-at (iso-timestamp) :type string))
 
@@ -390,6 +392,7 @@ When CWD is non-empty, keep only sessions matching the normalized directory."
   "You are cl-ag, a programmer working in a long-running SBCL image shared by every session on this project, models over ACP and humans over Sly alike. Its functions, packages and state persist between calls and are visible to the others.
 Tools: read, write, edit, ls, find and grep for files; lisp evaluates forms in the image, with a timeout of up to 86400 seconds; mcp_search and mcp_call reach configured MCP servers.
 There is no shell. Lisp has files, pipes, processes and the network. For host programs that need credentials or host state, such as git push or guix build, call (host-exit '(\"git\" \"push\")) from lisp with an argv list; shells are refused and the call may be denied.
+Your conversation is (context), a list of message plists in the image. It is read before each model call; a changed list is used when well formed and reverted otherwise.
 A tool result may end with a usage line: turn, context used against the window, tokens, cost and elapsed minutes."
   "Short runtime description that opens the system prompt.")
 
@@ -764,12 +767,90 @@ Returns (VALUES COMPACTED-P SUMMARY-OR-REASON)."
           (setf (session-messages session)
                 (cons (list :role :summary
                             :content (format nil "[Compacted session summary]~%~a" summary))
-                      recent))
+                      recent)
+                (session-image-context session) nil)
           (setf (session-last-input-tokens session)
                 (estimate-messages-tokens (session-messages session)))
           (record-session-llm-usage session active-llm resp)
           (ignore-errors (session-save session))
           (values t summary)))))
+
+(defun malformed-context-reason (context)
+  "Return why CONTEXT, read from the image, is not a list of message plists shaped as the
+controller stores them, or NIL when it is."
+  (flet ((plist-p (x)
+           "True when X is a proper list of even length."
+           (and (listp x)
+                (let ((n (ignore-errors (list-length x))))
+                  (and n (evenp n))))))
+    (if (not (and (listp context) (ignore-errors (list-length context))))
+        "the context is not a proper list"
+        (loop for message in context
+              for n from 1
+              for role = (and (plist-p message) (getf message :role))
+              for calls = (and (eq role :assistant) (getf message :tool-calls))
+              do (cond
+                   ((not (plist-p message))
+                    (return (format nil "message ~d is not a plist" n)))
+                   ((not (member role '(:user :assistant :tool-result :summary)))
+                    (return (format nil "message ~d has role ~s" n role)))
+                   ((not (stringp (getf message :content)))
+                    (return (format nil "message ~d has no string :content" n)))
+                   ((and (eq role :tool-result) (not (stringp (getf message :tool-call-id))))
+                    (return (format nil "message ~d has no string :tool-call-id" n)))
+                   ((not (and (listp calls) (ignore-errors (list-length calls))
+                              (every (lambda (call)
+                                       (and (plist-p call)
+                                            (stringp (getf call :id))
+                                            (stringp (getf call :name))
+                                            (typep (getf call :arguments-json) '(or null string))))
+                                     calls)))
+                    (return (format nil "message ~d has malformed :tool-calls" n))))))))
+
+(defun append-line-to-newest (messages line)
+  "Return MESSAGES with LINE appended on its own line to the newest message's content."
+  (let ((newest (copy-list (car (last messages)))))
+    (setf (getf newest :content) (format nil "~a~%~a" (or (getf newest :content) "") line))
+    (append (butlast messages) (list newest))))
+
+(defun push-image-context (session messages)
+  "Store MESSAGES, serialized, as SESSION's context in the image and remember what was stored."
+  (let ((serialized (mapcar #'serialize-message-for-disk messages)))
+    (worker-set-context (ensure-worker-client (session-cwd session)) (session-id session) serialized)
+    (setf (session-image-context session) serialized)))
+
+(defun sync-image-context (session messages)
+  "Before a model call, read SESSION's context from the image and return the messages to send.
+When it differs from what was last stored, a well-formed edit is adopted, followed by the
+MESSAGES added since, and a malformed one is reverted with an error appended to the newest
+message; the result is stored back. With nothing stored yet, or no context in the image,
+MESSAGES are returned unchanged."
+  (let ((pushed (session-image-context session)))
+    (if (null pushed)
+        messages
+        (multiple-value-bind (context present error)
+            (worker-get-context (ensure-worker-client (session-cwd session)) (session-id session))
+          (if (or (not present) (and (null error) (equal context pushed)))
+              messages
+              (let* ((reason (or error (malformed-context-reason context)))
+                     (next (if reason
+                               (append-line-to-newest
+                                messages (format nil "[Context edit reverted: ~a]" reason))
+                               (append (mapcar #'deserialize-message-from-disk context)
+                                       (nthcdr (length pushed) messages)))))
+                (push-image-context session next)
+                next))))))
+
+(defun usage-meter-line (session turn start)
+  "Return the usage line for TURN of the prompt that began at internal real time START: context
+size against the window, the session's cumulative tokens and cost, and elapsed minutes."
+  (format nil "[turn ~d | context ~:d/~:d | tokens ~:d | $~,4f | ~,1f min]"
+          turn
+          (session-context-used-tokens session)
+          (model-context-window (session-model session))
+          (+ (session-input-tokens session) (session-output-tokens session))
+          (session-cost-usd session)
+          (/ (- (get-internal-real-time) start) internal-time-units-per-second 60.0)))
 
 (defun apply-llm-enter-effects (messages effects)
   "Apply :ADD-MESSAGES and :ABORT effects returned by :LLM-QUERY :ENTER hooks."
@@ -824,6 +905,8 @@ Propagates dynamic scopes, hooks, and recursion depth across nested invocations.
                                                      :parser return-parser)))))
          (*invoke-depth* (1+ *invoke-depth*))
          (*session-cwd* active-cwd)
+         (*session-id* (if session (session-id session) *session-id*))
+         (start (get-internal-real-time))
          (*active-hooks* (append extra-hooks *active-hooks*)))
     (dispatch-hooks :invoke :enter (list :task task :cwd active-cwd))
     (let ((supplied (find :supply-result
@@ -848,6 +931,8 @@ Propagates dynamic scopes, hooks, and recursion depth across nested invocations.
            (loop for iteration from 0
                  do (when (cancelled-p)
                       (error 'agent-aborted :format-control "Turn cancelled."))
+                    (when session
+                      (setf messages (sync-image-context session messages)))
                     (when (and session (session-autocompact-p session))
                       (let ((threshold (floor (* (model-context-window model-id) 0.85))))
                         (setf (session-messages session) messages)
@@ -892,6 +977,8 @@ Propagates dynamic scopes, hooks, and recursion depth across nested invocations.
                                                   :content text
                                                   :reasoning reasoning
                                                   :tool-calls calls))))
+                        (when session
+                          (push-image-context session messages))
                         (if (null calls)
                             (let ((steered (when drain-steering-fn (funcall drain-steering-fn t))))
                               (if steered
@@ -935,6 +1022,10 @@ Propagates dynamic scopes, hooks, and recursion depth across nested invocations.
                                                               :images (getf res :images)))))
                                     (when on-tool-end
                                       (funcall on-tool-end cid cname res)))))
+                              (when session
+                                (setf messages (append-line-to-newest
+                                                messages
+                                                (usage-meter-line session (1+ iteration) start))))
                               (let ((steered (when drain-steering-fn (funcall drain-steering-fn))))
                                 (when steered
                                   (setf messages (append messages steered)))))))))

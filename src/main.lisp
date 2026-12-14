@@ -40,6 +40,7 @@
           for arg = (pop args)
           do (cond
                ((string= arg "--acp") (setf (getf opts :mode) :acp))
+               ((string= arg "--controller") (setf (getf opts :mode) :controller))
                ((string= arg "--worker") (setf (getf opts :mode) :worker))
                ((string= arg "--self-test")
                 (unless (eq (getf opts :mode) :worker)
@@ -57,15 +58,17 @@
 
 (defun print-usage ()
   "Print cl-ag CLI usage summary."
-  (format t "Usage: cl-ag [--acp | --worker | --self-test | -p PROMPT] [OPTIONS]~%~
+  (format t "Usage: cl-ag [--acp | --controller | --worker | --self-test | -p PROMPT] [OPTIONS]~%~
 Options:~%~
-  --acp                  Run native ACP JSON-RPC 2.0 server over stdio (for agent-shell)~%~
+  --acp                  Speak ACP over stdio (for agent-shell), relayed to the project's~%~
+                         controller, which this starts with its Lisp image when none runs~%~
+  --controller           Run the project's controller and image until killed (started by --acp)~%~
   --worker               Run the SBCL evaluator worker (normally inside its Guix container)~%~
   --self-test            Run offline self-test suite and exit~%~
   -p, --prompt TEXT      Run one prompt non-interactively and print the answer~%~
   --model ID             Select model (default: ~a)~%~
   --effort LEVEL         Select reasoning effort (default: ~a)~%~
-  --cwd DIR              Set working directory~%~
+  --cwd DIR              Set working directory, which is also the project~%~
   --resume ID            Resume saved session ID~%"
           *default-model* *default-reasoning-effort*))
 
@@ -152,9 +155,14 @@ Options:~%~
        (run-self-test)
        (sb-ext:exit :code 0))
       (:acp
+       (run-relay (getf opts :cwd))
+       (sb-ext:exit :code 0))
+      (:controller
        (fs:load-policy)
        (setf *mcp-manager* (load-mcp-config))
-       (run-acp-server)
+       (let ((thread (start-controller (getf opts :cwd))))
+         (when thread
+           (bt:join-thread thread)))
        (sb-ext:exit :code 0))
       ((:oneshot :repl)
        (fs:load-policy)

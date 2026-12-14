@@ -315,9 +315,6 @@ data: [DONE]~%~%"))
          (sess-file (namestring (merge-pathnames "session.sexp" root)))
          (step 0)
          (rec (make-instance 'cl-ag:trajectory-recorder :path traj))
-         (worker (make-instance 'cl-ag:worker-client
-                                :eval-fn (lambda (code &key &allow-other-keys)
-                                           (values (format nil "=> ~a" (eval (read-from-string code))) t nil ""))))
          (mock
            (make-instance
             'cl-ag:mock-llm
@@ -352,13 +349,12 @@ data: [DONE]~%~%"))
                  (assert (search "42" (getf (first (last messages)) :content)))
                  (cl-ag:make-llm-response :text "done" :input-tokens 10 :output-tokens 5))))))
          (session (cl-ag:make-session :cwd (namestring root) :model "mock-model")))
-    (let ((cl-ag:*worker-client* worker))
-      (let ((answer (cl-ag:with-agent-scope (:llm mock
-                                                :hooks (list rec (make-instance 'cl-ag:recursion-limit :max-depth 3)))
-                      (cl-ag:invoke "edit and verify" :session session))))
-        (assert (string= "done" answer))
-        (assert (string= "beta" (uiop:read-file-string file)))
-        (assert (probe-file traj))))
+    (let ((answer (cl-ag:with-agent-scope (:llm mock
+                                              :hooks (list rec (make-instance 'cl-ag:recursion-limit :max-depth 3)))
+                    (cl-ag:invoke "edit and verify" :session session))))
+      (assert (string= "done" answer))
+      (assert (string= "beta" (uiop:read-file-string file)))
+      (assert (probe-file traj)))
     (cl-ag:session-save session sess-file)
     (let ((loaded (cl-ag:session-load sess-file)))
       (assert (string= (cl-ag::session-id session) (cl-ag::session-id loaded)))
@@ -1345,12 +1341,8 @@ cwd/symlink rm checks, symlink/hardlink preservation, and read-file UTF-8/newlin
                 (cl-ag:policy-denied () t))))))
 
 (defun check-worker-command-and-mcp-hardening (root)
-  "Verify per-session worker isolation, bounded worker/command drains, MCP 404 re-init,
+  "Verify bounded worker/command drains, MCP 404 re-init,
 MCP all-server error isolation, and MCP mutating call authorization."
-  (let* ((dir (string-right-trim "/" (namestring root)))
-         (s1 (cl-ag:make-session :cwd dir))
-         (s2 (cl-ag:make-session :cwd dir)))
-    (assert (not (eq (cl-ag::ensure-session-worker s1) (cl-ag::ensure-session-worker s2)))))
   (let* ((cl-ag:*cancel-flag* (list t))
          (stream (make-string-input-stream "")))
     (multiple-value-bind (line status)
@@ -1560,6 +1552,200 @@ MCP all-server error isolation, and MCP mutating call authorization."
       (if old-key (sb-posix:setenv "ANTHROPIC_API_KEY" old-key 1)
           (sb-posix:unsetenv "ANTHROPIC_API_KEY")))))
 
+(defun in-process-image-reply (request)
+  "Answer image REQUEST with the worker's own functions in this process, standing in for the
+project's image."
+  (let ((op (gethash "op" request)))
+    (if (member op '("get-context" "set-context") :test #'equal)
+        (cl-ag-worker::context-reply request)
+        (cl-ag-worker::eval-request 0 (or (gethash "code" request) "") (gethash "timeout" request)
+                                    :tool-call (when (equal op "tool") request)
+                                    :session (gethash "session" request)))))
+
+(defun lisp-tool-call (id code)
+  "Return an LLM response asking for one lisp tool call, ID, evaluating CODE."
+  (cl-ag:make-llm-response
+   :tool-calls (list (cl-ag::make-tool-call-item
+                      :id id :name "lisp"
+                      :arguments-json (json:stringify (cl-ag:json-object "code" code))
+                      :arguments (cl-ag:json-object "code" code)))))
+
+(defun check-image-contexts-and-meter (root)
+  "Verify that a session's context lives in the image, that a well-formed edit made there is
+adopted with the later messages kept, that a malformed one is reverted with an error, and that
+each tool round ends with the usage line."
+  (let* ((step 0)
+         (seen nil)
+         (session (cl-ag:make-session :cwd (namestring root) :model "mock-model"))
+         (sid (cl-ag::session-id session))
+         (mock (make-instance
+                'cl-ag:mock-llm
+                :handler (lambda (messages &key &allow-other-keys)
+                           (push messages seen)
+                           (case (incf step)
+                             (1 (lisp-tool-call "e1" "(setf (context) (last (context) 2))"))
+                             (2 (lisp-tool-call "e2" "(setf (context) (list :bad))"))
+                             (t (cl-ag:make-llm-response :text "done")))))))
+    (setf (cl-ag::session-messages session)
+          (list (list :role :user :content "old question")
+                (list :role :assistant :content "old answer" :tool-calls nil)))
+    (assert (equal "done" (cl-ag:invoke "first" :session session :llm mock)))
+    (destructuring-bind (third-call second-call first-call) seen
+      (assert (= 3 (length first-call)))
+      (assert (= 3 (length second-call)))
+      (assert (equal "first" (getf (first second-call) :content)))
+      (assert (search "[turn 1 | context " (getf (third second-call) :content)))
+      (assert (= 5 (length third-call)))
+      (assert (search "[turn 2 | context " (getf (fifth third-call) :content)))
+      (assert (search "[Context edit reverted: message 1 is not a plist]"
+                      (getf (fifth third-call) :content))))
+    (assert (equal (mapcar #'cl-ag::serialize-message-for-disk (cl-ag::session-messages session))
+                   (cl-ag-worker:context sid)))
+    (assert (eq :user (getf (first (cl-ag-worker:context sid)) :role)))
+    (assert (null (cl-ag::malformed-context-reason (cl-ag-worker:context sid))))
+    (assert (search "role :ROBOT" (cl-ag::malformed-context-reason
+                                    '((:role :robot :content "x")))))
+    (assert (search "tool-calls" (cl-ag::malformed-context-reason
+                                  '((:role :assistant :content "" :tool-calls ((:id 1)))))))))
+
+(defun check-image-calls (root)
+  "Verify that calls forwarded from the image to the controller's host exit and MCP client are
+judged under the shared mode with the global approver, from any thread."
+  (let ((dir (string-right-trim "/" (namestring root)))
+        (executed nil)
+        (old-executor cl-ag:*command-executor-fn*)
+        (old-approver cl-ag:*approver*)
+        (old-mode cl-ag:*permission-mode*))
+    (flet ((call (name &rest pairs)
+             "Run the image's call NAME with argument PAIRS in a new thread and return the reply."
+             (bt:join-thread
+              (bt:make-thread
+               (lambda ()
+                 (cl-ag::image-call-reply
+                  (cl-ag:json-object "type" "call" "id" 7 "name" name
+                                     "arguments" (apply #'cl-ag:json-object pairs))
+                  dir))))))
+      (unwind-protect
+           (progn
+             (setf cl-ag:*command-executor-fn* (lambda (argv &key &allow-other-keys)
+                                                 (push argv executed)
+                                                 (values "pushed" 0 nil nil))
+                   cl-ag:*approver* nil)
+             (cl-ag:set-permission-mode "auto")
+             (let ((reply (call "host-exit" "argv" #("git" "push"))))
+               (assert (eql 7 (gethash "id" reply)))
+               (assert (not (gethash "ok" reply)))
+               (assert (search "No approver" (gethash "error" reply)))
+               (assert (null executed)))
+             (assert (search "MCP call blocked"
+                             (gethash "error" (call "mcp-call" "server" "jira" "tool" "jira_create_issue"
+                                                    "arguments" (cl-ag:json-object)))))
+             (setf cl-ag:*approver* (make-instance 'cl-ag:mock-approver
+                                                   :handler (lambda (req)
+                                                              (declare (ignore req))
+                                                              (list :decision :approve))))
+             (let ((reply (call "host-exit" "argv" #("git" "push"))))
+               (assert (gethash "ok" reply))
+               (assert (equal "pushed" (cl-ag::json-get reply "value" "output")))
+               (assert (eql 0 (cl-ag::json-get reply "value" "exitCode")))
+               (assert (equal '("git" "push") (first executed))))
+             (assert (search "refuses shell" (gethash "error" (call "host-exit" "argv" #("sh" "-c" "true")))))
+             (assert (search "Unknown controller function" (gethash "error" (call "eval"))))
+             (cl-ag:set-permission-mode "bypassPermissions")
+             (setf cl-ag:*approver* nil)
+             (assert (gethash "ok" (call "host-exit" "argv" #("scp" "a" "host:b")))))
+        (setf cl-ag:*command-executor-fn* old-executor
+              cl-ag:*approver* old-approver)
+        (cl-ag:set-permission-mode old-mode)))))
+
+(defun open-relay (project)
+  "Run RUN-RELAY for PROJECT in a thread over two pipes and return (VALUES TO FROM THREAD), the
+streams a client writes requests to and reads replies from."
+  (multiple-value-bind (in-read in-write) (sb-posix:pipe)
+    (multiple-value-bind (out-read out-write) (sb-posix:pipe)
+      (let ((relay-in (sb-sys:make-fd-stream in-read :input t :external-format :utf-8))
+            (relay-out (sb-sys:make-fd-stream out-write :output t :external-format :utf-8)))
+        (values (sb-sys:make-fd-stream in-write :output t :external-format :utf-8)
+                (sb-sys:make-fd-stream out-read :input t :external-format :utf-8)
+                (bt:make-thread (lambda ()
+                                  (unwind-protect (cl-ag:run-relay project :input relay-in :output relay-out)
+                                    (close relay-out)
+                                    (close relay-in)))))))))
+
+(defun relay-request (to from id method params)
+  "Send JSON-RPC request ID calling METHOD with PARAMS on TO and return the frames read from FROM
+up to and including its reply, newest first."
+  (write-line (json:stringify (cl-ag:json-object "jsonrpc" "2.0" "id" id "method" method "params" params)) to)
+  (finish-output to)
+  (loop for frame = (json:parse (read-line from))
+        collect frame into frames
+        when (eql id (gethash "id" frame))
+          return (reverse frames)))
+
+(defun check-controller-and-relay (root)
+  "Verify that relayed ACP clients of one project share one controller and image: a definition
+made by one client's session is seen by the other's, a mode chosen by one is announced to the
+other, and the image outlives both clients."
+  (let* ((dir (string-right-trim "/" (namestring root)))
+         (project (format nil "~a/shared-project" dir))
+         (old-state (sb-posix:getenv "XDG_STATE_HOME"))
+         (old-mode cl-ag:*permission-mode*)
+         (calls 0)
+         (factory (lambda (session)
+                    (declare (ignore session))
+                    (make-instance
+                     'cl-ag:mock-llm
+                     :handler (lambda (messages &key &allow-other-keys)
+                                (let ((newest (car (last messages))))
+                                  (if (eq :user (getf newest :role))
+                                      (lisp-tool-call (format nil "r~d" (incf calls))
+                                                      (if (search "define" (getf newest :content))
+                                                          "(defparameter cl-user::*shared-image-value* 41)"
+                                                          "(1+ cl-user::*shared-image-value*)"))
+                                      (cl-ag:make-llm-response :text "ok"))))))))
+    (ensure-directories-exist (format nil "~a/" project))
+    (unwind-protect
+         (progn
+           (sb-posix:setenv "XDG_STATE_HOME" (format nil "~a/state" dir) 1)
+           (let ((worker cl-ag:*worker-client*)
+                 (controller (cl-ag:start-controller project :llm-factory factory
+                                                             :worker cl-ag:*worker-client*)))
+             (assert controller)
+             (multiple-value-bind (to-a from-a thread-a) (open-relay project)
+               (multiple-value-bind (to-b from-b thread-b) (open-relay project)
+                 (let ((sid-a (cl-ag::json-get (car (last (relay-request to-a from-a 1 "session/new"
+                                                                         (cl-ag:json-object "cwd" project))))
+                                               "result" "sessionId"))
+                       (sid-b (cl-ag::json-get (car (last (relay-request to-b from-b 1 "session/new"
+                                                                         (cl-ag:json-object "cwd" project))))
+                                               "result" "sessionId")))
+                   (relay-request to-a from-a 2 "session/prompt"
+                                  (cl-ag:json-object "sessionId" sid-a "prompt"
+                                                     (vector (cl-ag:json-object "type" "text" "text" "define it"))))
+                   (let ((frames (relay-request to-b from-b 2 "session/prompt"
+                                                (cl-ag:json-object "sessionId" sid-b "prompt"
+                                                                   (vector (cl-ag:json-object "type" "text" "text" "use it"))))))
+                     (assert (some (lambda (f)
+                                     (and (equal "tool_call_update" (cl-ag::json-get f "params" "update" "sessionUpdate"))
+                                          (search "=> 42" (json:stringify f))))
+                                   frames)))
+                   (relay-request to-a from-a 3 "session/set_mode"
+                                  (cl-ag:json-object "sessionId" sid-a "modeId" "bypassPermissions"))
+                   (assert (loop for frame = (json:parse (read-line from-b))
+                                 thereis (and (equal "current_mode_update"
+                                                     (cl-ag::json-get frame "params" "update" "sessionUpdate"))
+                                              (equal sid-b (cl-ag::json-get frame "params" "sessionId")))))
+                   (close to-a)
+                   (close to-b)
+                   (bt:join-thread thread-a)
+                   (bt:join-thread thread-b)
+                   (assert (eq worker cl-ag:*worker-client*))
+                   (assert (cl-ag-worker:context sid-a))
+                   (assert (cl-ag-worker:context sid-b)))))
+             (bt:destroy-thread controller)))
+      (cl-ag:set-permission-mode old-mode)
+      (if old-state (sb-posix:setenv "XDG_STATE_HOME" old-state 1) (sb-posix:unsetenv "XDG_STATE_HOME")))))
+
 (let ((old-models (sb-posix:getenv "CL_AG_MODELS_FILE"))
       (repo-models (namestring (merge-pathnames "models.json" *load-truename*))))
   (unwind-protect
@@ -1568,7 +1754,9 @@ MCP all-server error isolation, and MCP mutating call authorization."
          (check-personal-providers)
          (cl-ag:run-self-test)
          (cl-ag-fs:load-policy)
-         (setf cl-ag-fs::*internal-host-scanner* (cl-ppcre:create-scanner "[.]example[.]test$"))
+         (setf cl-ag-fs::*internal-host-scanner* (cl-ppcre:create-scanner "[.]example[.]test$")
+               cl-ag:*worker-client* (make-instance 'cl-ag:worker-client
+                                                    :request-fn #'in-process-image-reply))
          (with-scratch-directory (root)
            (check-fixed-denies)
            (check-host-exit-and-modes root)
@@ -1581,9 +1769,12 @@ MCP all-server error isolation, and MCP mutating call authorization."
            (check-mcp-client root)
            (check-acp-server root)
            (check-acp-extended-features root)
-           (check-acp-and-session-stability root)))
+           (check-acp-and-session-stability root)
+           (check-image-contexts-and-meter root)
+           (check-image-calls root)
+           (check-controller-and-relay root)))
     (if old-models
         (sb-posix:setenv "CL_AG_MODELS_FILE" old-models 1)
         (sb-posix:unsetenv "CL_AG_MODELS_FILE"))))
 
-(format t "PASS: all cl-ag fixed-deny, host-exit, mode, SSE, kernel/hooks, MCP, and ACP checks.~%")
+(format t "PASS: all cl-ag fixed-deny, host-exit, mode, SSE, kernel/hooks, MCP, ACP, image context, image call and controller relay checks.~%")
