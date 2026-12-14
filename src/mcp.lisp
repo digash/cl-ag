@@ -10,6 +10,7 @@
   (name "" :type string)
   (url "" :type string)
   (description "" :type string)
+  (token-variable nil)
   (session-id nil)
   (initialized-p nil)
   (tools nil :type list))
@@ -42,7 +43,8 @@
                                (make-mcp-server
                                 :name name
                                 :url url
-                                :description (or (gethash "description" entry) ""))))))
+                                :description (or (gethash "description" entry) "")
+                                :token-variable (gethash "tokenVariable" entry))))))
                    servers))))
     manager))
 
@@ -90,6 +92,20 @@ so the key never reaches any other server; otherwise NIL."
     (when (and gateway-host host (string-equal gateway-host host))
       (uiop:getenvp *gateway-key-variable*))))
 
+(defun mcp-server-bearer-token (server)
+  "Return the value of SERVER's TOKEN-VARIABLE when it has one, so that token goes to SERVER
+alone; otherwise the gateway key as MCP-BEARER-TOKEN allows it."
+  (let ((variable (mcp-server-token-variable server)))
+    (if variable
+        (uiop:getenvp variable)
+        (mcp-bearer-token (mcp-server-url server)))))
+
+(defun mcp-token-variables ()
+  "Return the TOKEN-VARIABLE names of the servers in *MCP-MANAGER*, or in the MCP configuration
+when no manager is loaded."
+  (loop for server being the hash-values of (mcp-servers (or *mcp-manager* (load-mcp-config)))
+        when (mcp-server-token-variable server) collect it))
+
 (defun mcp-rpc (manager server method &key params notification (allow-reinit t))
   "Send one Streamable HTTP JSON-RPC 2.0 request or notification to MCP SERVER.
 Automatically re-initializes and retries once on HTTP 404 when a session id has expired."
@@ -129,7 +145,7 @@ Automatically re-initializes and retries once on HTTP 404 when a session id has 
           (multiple-value-bind (body status resp-headers)
               (http-post-json (mcp-server-url server) payload
                               :headers headers
-                              :bearer-token (mcp-bearer-token (mcp-server-url server))
+                              :bearer-token (mcp-server-bearer-token server)
                               :read-timeout 60)
             (let ((sid (extract-header-ci resp-headers "mcp-session-id")))
               (when (and sid (plusp (length sid)))
