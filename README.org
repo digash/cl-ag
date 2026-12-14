@@ -61,7 +61,8 @@ for files, =lisp= for evaluation in the Lisp image with a timeout of up to
 86,400 seconds, and =mcp_search= and =mcp_call= for configured MCP servers.
 There is no shell tool. Host programs that need credentials or host state,
 such as =git push=, go through =host-exit=, which takes an argv list and
-refuses shell interpreters, including =env sh= and =busybox sh=.
+refuses shell interpreters, including =env sh= and =busybox sh=. The file
+tools run in the Lisp image, on the same functions a human calls there.
 
 There are two permission modes and no human approval prompt.
 
@@ -76,7 +77,42 @@ never judged. The mode belongs to the project, not the session:
 in any session switches every session the controller serves. The approver sees the
 recent user requests of every session in the project and
 =~/.config/cl-ag/AGENTS.md=, never the project's =AGENTS.md=. The MCP client
-sends the gateway key only to the gateway's own host.
+sends the gateway key only to the gateway's own host. A site extension
+supplies the approver by setting =cl-ag:*approver*= globally; the controller
+uses it for every session and for calls forwarded from the image.
+
+* One image per project
+
+The first =cl-ag --acp= for a project starts its controller, =cl-ag
+--controller=, which starts the project's Lisp image at once. Every
+=cl-ag --acp= process, the first included, relays its standard input and
+output to the controller over the Unix socket =controller.sock= in the
+project's state directory. The project is the directory given by =--cwd=,
+by default the working directory. Running =cl-ag --acp= by hand starts the
+image the same way. The controller and the image stay up when the last
+client disconnects; there is no command to stop them yet, so kill the
+controller process, which takes the image with it. The controller logs to
+=controller.log= in the state directory.
+
+Every session of the project, and Sly, share the one image. In it:
+
+- =(context)= is the running session's conversation, a list of message
+  plists, and =(context id)= any session's; =*contexts*= holds them all by
+  session id. The controller reads a session's context before each model
+  call. A changed list is used when it is well formed, with the messages
+  added since; otherwise it is reverted and the newest message says why.
+  Automatic compaction at 85% of the window stays. The approver never reads
+  user requests from a context.
+- =(host-exit argv &key cwd timeout)= asks the controller to run a host
+  program, judged under the project's mode as from the =lisp= tool.
+- =(mcp-call-tool server tool arguments)= asks the controller, which holds
+  the gateway key, to call an MCP tool, judged as =mcp_call= is.
+
+Evaluation in the image is never judged, and evaluations from different
+sessions run concurrently. After each round of tool calls the controller
+appends a usage line to the newest tool result: the round's number within
+the prompt, context size against the window, the session's tokens and cost,
+and minutes since the prompt began.
 
 * Sandbox
 

@@ -53,7 +53,12 @@ traversal, parallel regex search, Linux /proc introspection, and protected-path 
                     (#:dissect #:dissect)
                     (#:gray #:trivial-gray-streams))
   (:export #:main
-           #:run-self-test)
+           #:run-self-test
+           #:*session-id*
+           #:*contexts*
+           #:context
+           #:host-exit
+           #:mcp-call-tool)
   (:documentation "Persistent NDJSON SBCL evaluator worker, sandboxed by its Guix container's mounts and namespaces."))
 
 (defpackage #:cl-ag-user
@@ -61,6 +66,7 @@ traversal, parallel regex search, Linux /proc introspection, and protected-path 
   (:import-from #:access #:access #:accesses)
   (:import-from #:metabang.bind #:bind)
   (:import-from #:trivial-do #:dohash #:doalist #:dolist*)
+  (:import-from #:cl-ag-worker #:*session-id* #:*contexts* #:context #:host-exit #:mcp-call-tool)
   (:local-nicknames (#:posix #:sb-posix)
                     (#:fs #:uiop)
                     (#:pu #:pathname-utils)
@@ -100,7 +106,8 @@ traversal, parallel regex search, Linux /proc introspection, and protected-path 
                     (#:bt #:bordeaux-threads)
                     (#:dissect #:dissect))
   (:documentation "Default interactive evaluation package for cl-ag's isolated
-SBCL worker, exposing :cl-ag-fs helpers, arrow macros, access/bind/trivial-do,
+SBCL worker, exposing :cl-ag-fs helpers, the session contexts, the forwarded host exit
+and MCP call, arrow macros, access/bind/trivial-do,
 and short package-local nicknames for all preloaded Guix Common Lisp libraries."))
 
 (defpackage #:cl-ag
@@ -190,6 +197,8 @@ and short package-local nicknames for all preloaded Guix Common Lisp libraries."
            #:load-available-skills
            #:invoke
            #:run-acp-server
+           #:start-controller
+           #:run-relay
            #:run-self-test
            #:main)
   (:documentation "Pure Common Lisp coding agent with Jaz-inspired hooks,
