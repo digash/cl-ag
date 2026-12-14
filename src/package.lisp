@@ -137,19 +137,15 @@ and short package-local nicknames for all preloaded Guix Common Lisp libraries."
            #:*http-request-fn*
            #:*command-executor-fn*
            #:*command-output-fn*
-           #:*human-approval-fn*
-           #:*session-allowed-commands*
            #:*audit-log-fn*
            #:*active-hooks*
            #:*tool-scope*
            #:*llm-backend*
            #:*approver*
+           #:*permission-mode*
            #:*mcp-manager*
            #:*worker-client*
            #:*session-cwd*
-           #:*current-task*
-           #:*recent-user-tasks*
-           #:*read-only-mode*
            #:*cancel-flag*
            #:*default-model*
            #:*default-reasoning-effort*
@@ -160,16 +156,14 @@ and short package-local nicknames for all preloaded Guix Common Lisp libraries."
            #:http-post-json
            #:read-sse-events
            #:request-digest
-           #:command-approval-key
-           #:classify-command
-           #:session-command-allowed-p
-           #:remember-session-command
-           #:authorize-command
+           #:fixed-deny-reason
+           #:set-permission-mode
+           #:record-user-request
+           #:recent-user-requests
            #:base-approver
            #:mock-approver
            #:evaluate-approval
-           #:run-command
-           #:run-git
+           #:host-exit
            #:base-llm
            #:responses-llm
            #:mock-llm
@@ -197,14 +191,12 @@ and short package-local nicknames for all preloaded Guix Common Lisp libraries."
            #:mcp-call-tool
            #:worker-client
            #:worker-eval
-           #:worker-set-read-only
            #:worker-close
            #:tool-spec
            #:default-tools
            #:tool-schemas
            #:execute-tool
            #:agent-session
-           #:session-allowed-commands
            #:make-session
            #:session-save
            #:session-load
@@ -219,5 +211,5 @@ and short package-local nicknames for all preloaded Guix Common Lisp libraries."
            #:main)
   (:documentation "Pure Common Lisp coding agent with Jaz-inspired hooks,
 scopes and recursion limits; structured :cl-ag-fs file tools; isolated SBCL worker;
-supervised argv-only git/run execution with optional auto-approval; pure-CL MCP
+an argv-only host exit judged by the site approver in auto mode; pure-CL MCP
 clients; and a native ACP server for Emacs agent-shell."))

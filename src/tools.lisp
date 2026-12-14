@@ -2,15 +2,6 @@
 
 (in-package #:cl-ag)
 
-(declaim (ftype (function (&key (:read-only t)) list) default-tools))
-(declaim (ftype (function (t &key (:session t) (:images t) (:cwd t) (:llm t)
-                              (:tools t) (:hooks t) (:return-type t) (:return-parser t)
-                              (:on-text-delta t) (:on-thought-delta t)
-                              (:on-tool-start t) (:on-tool-end t) (:on-tool-output t)
-                              (:on-usage-update t) (:drain-steering-fn t))
-                          t)
-                invoke))
-
 (defvar *session-cwd* nil
   "Working directory for relative tool paths in the active session.")
 
@@ -19,7 +10,6 @@
   (name "" :type string)
   (description "" :type string)
   (kind "other" :type string)
-  (read-only-p nil :type boolean)
   (parameters nil)
   (handler nil))
 
@@ -81,7 +71,6 @@
    (make-tool-spec
     :name "read"
     :kind "read"
-    :read-only-p t
     :description "Read text file (1-based offset) or image (image=true)."
     :parameters (schema-object
                  (list "path" (schema-prop "string" "File path.")
@@ -109,7 +98,6 @@
    (make-tool-spec
     :name "write"
     :kind "edit"
-    :read-only-p nil
     :description "Write UTF-8 file, creating parent dirs and preserving links/mode."
     :parameters (schema-object
                  (list "path" (schema-prop "string" "File path.")
@@ -129,7 +117,6 @@
    (make-tool-spec
     :name "edit"
     :kind "edit"
-    :read-only-p nil
     :description "Apply exact unique disjoint replacements and return unified diff."
     :parameters (schema-object
                  (list "path" (schema-prop "string" "File path.")
@@ -161,7 +148,6 @@
    (make-tool-spec
     :name "ls"
     :kind "read"
-    :read-only-p t
     :description "List directory entries."
     :parameters (schema-object
                  (list "path" (schema-prop "string" "Directory (default cwd).")
@@ -177,7 +163,6 @@
    (make-tool-spec
     :name "find"
     :kind "search"
-    :read-only-p t
     :description "Find paths matching basename glob."
     :parameters (schema-object
                  (list "pattern" (schema-prop "string" "Basename glob.")
@@ -201,7 +186,6 @@
    (make-tool-spec
     :name "grep"
     :kind "search"
-    :read-only-p t
     :description "Search text files by regex or literal=true."
     :parameters (schema-object
                  (list "pattern" (schema-prop "string" "Search pattern.")
@@ -228,71 +212,17 @@
                                   limit)
                                  :ok t))))))
 
-(defun format-command-result (res)
-  "Convert RUN-COMMAND plist RES into a model-facing tool result plist."
-  (let* ((ok (getf res :ok))
-         (code (getf res :exit-code))
-         (output (or (getf res :output) ""))
-         (spill (getf res :full-output-path))
-         (body (if (and (getf res :truncated) spill)
-                   (format nil "~a~%[Output truncated; full output saved to ~a]" output spill)
-                   output))
-         (text (if ok
-                   (if (plusp (length body)) body (format nil "(exit ~d)" code))
-                   (format nil "Command failed (exit ~d):~%~a" code body))))
-    (list :ok ok
-          :text text
-          :exit-code code
-          :audit (getf res :audit)
-          :truncated (getf res :truncated)
-          :full-output-path spill)))
-
 (defun make-system-tool-specs ()
-  "Build supervised git, run, isolated lisp, recursive invoke, and MCP tools."
+  "Build the lisp evaluation tool and the MCP tools."
   (list
-   (make-tool-spec
-    :name "git"
-    :kind "execute"
-    :read-only-p nil
-    :description "Run git with argv list (no shell)."
-    :parameters (schema-object
-                 (list "args" (json-object "type" "array" "minItems" 1
-                                           "items" (json-object "type" "string"))
-                       "cwd" (schema-prop "string" "Working dir.")
-                       "timeout" (schema-prop "integer" "Timeout sec (default 120)." "minimum" 1 "maximum" 1800))
-                 '("args"))
-    :handler (lambda (args)
-               (let ((argv (coerce (gethash "args" args) 'list))
-                     (cwd (resolve-tool-path (gethash "cwd" args)))
-                     (timeout (or (gethash "timeout" args) 120)))
-                 (format-command-result (run-git argv :cwd cwd :timeout timeout)))))
-   (make-tool-spec
-    :name "run"
-    :kind "execute"
-    :read-only-p nil
-    :description "Run external program by direct argv (no shell)."
-    :parameters (schema-object
-                 (list "program" (schema-prop "string" "Executable.")
-                       "args" (json-object "type" "array" "items" (json-object "type" "string"))
-                       "cwd" (schema-prop "string" "Working dir.")
-                       "timeout" (schema-prop "integer" "Timeout sec (default 120)." "minimum" 1 "maximum" 1800))
-                 '("program"))
-    :handler (lambda (args)
-               (let* ((prog (gethash "program" args))
-                      (rest-args (let ((v (gethash "args" args)))
-                                   (when (vectorp v) (coerce v 'list))))
-                      (cwd (resolve-tool-path (gethash "cwd" args)))
-                      (timeout (or (gethash "timeout" args) 120)))
-                 (format-command-result (run-command (cons prog rest-args) :cwd cwd :timeout timeout)))))
    (make-tool-spec
     :name "lisp"
     :kind "other"
-    :read-only-p nil
-    :description "Eval Common Lisp in sandboxed secret-free SBCL worker."
+    :description "Eval Common Lisp in the project's shared SBCL image."
     :parameters (schema-object
                  (list "code" (schema-prop "string" "CL form(s).")
-                       "timeout" (schema-prop "integer" "Timeout sec (default 60)." "minimum" 1 "maximum" 600)
-                       "reset" (schema-prop "boolean" "Restart worker first."))
+                       "timeout" (schema-prop "integer" "Timeout sec (default 60)." "minimum" 1 "maximum" 86400)
+                       "reset" (schema-prop "boolean" "Restart image first."))
                  '("code"))
     :handler (lambda (args)
                (let ((client (ensure-worker-client (or *session-cwd* (fs:cwd)))))
@@ -300,35 +230,11 @@
                      (worker-eval client
                                   (gethash "code" args)
                                   :timeout (or (gethash "timeout" args) 60)
-                                  :reset (gethash "reset" args)
-                                  :read-only (or *read-only-mode* fs:*read-only-p*))
+                                  :reset (gethash "reset" args))
                    (list :ok ok :text text :images images :diff diff)))))
-   (make-tool-spec
-    :name "invoke"
-    :kind "other"
-    :read-only-p t
-    :description "Run scoped sub-agent on focused subtask."
-    :parameters (schema-object
-                 (list "task" (schema-prop "string" "Subtask prompt.")
-                       "readOnly" (schema-prop "boolean" "Read-only tools (default true)."))
-                 '("task"))
-    :handler (lambda (args)
-               (let* ((subtask (gethash "task" args))
-                      (ro-present (multiple-value-bind (v p) (gethash "readOnly" args)
-                                    (if p v t)))
-                      (sub-tools (if ro-present
-                                     (remove-if-not #'tool-spec-read-only-p (default-tools))
-                                     (default-tools))))
-                 (wrap-tool-text "cl-ag-subagent"
-                                 (princ-to-string
-                                  (with-agent-scope (:tools sub-tools
-                                                     :read-only (or ro-present *read-only-mode*))
-                                    (invoke subtask)))
-                                 :ok t))))
    (make-tool-spec
     :name "mcp_search"
     :kind "search"
-    :read-only-p t
     :description "List MCP servers or search their tools."
     :parameters (schema-object
                  (list "query" (schema-prop "string" "Keyword; omit to list servers.")
@@ -358,8 +264,7 @@
    (make-tool-spec
     :name "mcp_call"
     :kind "other"
-    :read-only-p nil
-    :description "Call tool on approved MCP server."
+    :description "Call tool on configured MCP server."
     :parameters (schema-object
                  (list "server" (schema-prop "string" "MCP server name.")
                        "tool" (schema-prop "string" "Tool name.")
@@ -382,23 +287,18 @@
                         (rendered (if (hash-table-p res) (json:stringify res) (princ-to-string res))))
                    (wrap-tool-text "cl-ag-mcp" rendered :ok (not is-err))))))))
 
-(defun default-tools (&key read-only)
-  "Return the active list of TOOL-SPEC structs, respecting *TOOL-SCOPE*, READ-ONLY, and configured MCP servers."
-  (let* ((specs (or *tool-scope*
-                    (append (make-file-tool-specs) (make-system-tool-specs))))
-         (filtered (if (and (null *tool-scope*)
-                            *mcp-manager*
-                            (zerop (hash-table-count (mcp-servers *mcp-manager*))))
-                       (remove-if (lambda (spec)
-                                    (member (tool-spec-name spec) '("mcp_search" "mcp_call") :test #'string=))
-                                  specs)
-                       specs)))
-    (if read-only
-        (remove-if-not (lambda (spec)
-                         (or (tool-spec-read-only-p spec)
-                             (member (tool-spec-name spec) '("git" "run" "lisp") :test #'string=)))
-                       filtered)
-        filtered)))
+(defun default-tools ()
+  "Return the active TOOL-SPEC list: *TOOL-SCOPE* when set, else the nine standard tools,
+without the MCP tools when no MCP server is configured."
+  (let ((specs (or *tool-scope*
+                   (append (make-file-tool-specs) (make-system-tool-specs)))))
+    (if (and (null *tool-scope*)
+             *mcp-manager*
+             (zerop (hash-table-count (mcp-servers *mcp-manager*))))
+        (remove-if (lambda (spec)
+                     (member (tool-spec-name spec) '("mcp_search" "mcp_call") :test #'string=))
+                   specs)
+        specs)))
 
 (defun tool-schemas (specs)
   "Convert TOOL-SPEC list SPECS into LLM tool schema plists."

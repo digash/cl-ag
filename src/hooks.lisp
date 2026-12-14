@@ -129,14 +129,13 @@
                :payload (list (list :role :user
                                     :content "[Context window warning: summarize findings and wrap up concisely.]"))))))))
 
-(defmacro with-agent-scope ((&key hooks tools llm approver read-only) &body body)
-  "Evaluate BODY with dynamically scoped hooks, tools, LLM, approver, and mode.
+(defmacro with-agent-scope ((&key hooks tools llm approver) &body body)
+  "Evaluate BODY with dynamically scoped hooks, tools, LLM, and approver.
 Propagates automatically to nested INVOKE calls."
   (let ((hooks-var (gensym "HOOKS")))
     `(let* ((,hooks-var (append ,hooks *active-hooks*))
             (*active-hooks* (remove-duplicates ,hooks-var :test #'eq))
             (*tool-scope* ,(if tools tools '*tool-scope*))
             (*llm-backend* ,(if llm llm '*llm-backend*))
-            (*approver* ,(if approver approver '*approver*))
-            (*read-only-mode* ,(if read-only read-only '*read-only-mode*)))
+            (*approver* ,(if approver approver '*approver*)))
        ,@body)))
