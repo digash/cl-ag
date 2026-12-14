@@ -15,10 +15,28 @@
   "Serializes NDJSON frame writes on *RESPONSE-STREAM*.")
 
 (defvar *eval-lock* (bt:make-lock "cl-ag-worker-eval")
-  "Serializes access to *EVAL-THREAD*.")
+  "Serializes access to *EVAL-THREADS*.")
 
-(defvar *eval-thread* nil
-  "Currently executing evaluation thread, interrupted on cancel or timeout.")
+(defvar *eval-threads* (make-hash-table)
+  "Running evaluation threads by request id, interrupted on cancel or timeout.")
+
+(defvar *session-id* nil
+  "Id of the session whose evaluation is running, so (CONTEXT) finds that session's context.")
+
+(defvar *contexts* (make-hash-table :test #'equal)
+  "Each session's context by session id: the list of message plists the controller sends the model.")
+
+(defvar *call-lock* (bt:make-lock "cl-ag-worker-calls")
+  "Guards *CALLS* and *NEXT-CALL-ID*.")
+
+(defvar *call-replied* (bt:make-condition-variable :name "cl-ag-worker-calls")
+  "Notified whenever a controller reply arrives.")
+
+(defvar *calls* (make-hash-table)
+  "Pending calls to the controller by id; each value is NIL until the reply arrives.")
+
+(defvar *next-call-id* 0
+  "Last id given to a call to the controller.")
 
 (defvar *repl-package* nil
   "Persistent *PACKAGE* carried across REPL evaluations.")
@@ -254,8 +272,9 @@ streams incremental chunks to the controller."))
           for idx from 0 below 15
           do (format out "~2d: ~a~%" idx (dissect:present frame nil)))))
 
-(defun eval-request (id code timeout &key tool-call)
-  "Evaluate CODE or dispatch TOOL-CALL data using the same timeout and result lifecycle."
+(defun eval-request (id code timeout &key tool-call session)
+  "Evaluate CODE, with *SESSION-ID* bound to SESSION, or dispatch TOOL-CALL data using the same
+timeout and result lifecycle, and return the result frame."
   (let ((capture (make-instance 'streaming-capture-stream :request-id id))
         (images nil)
         (diff-text nil)
@@ -268,6 +287,7 @@ streams incremental chunks to the controller."))
     (flet ((run-eval ()
              "Read and evaluate each form in the package left by the previous form."
              (let ((*package* (or *repl-package* (find-package '#:cl-ag-user)))
+                   (*session-id* session)
                    (*standard-output* capture)
                    (*error-output* capture)
                    (*trace-output* capture)
@@ -341,8 +361,7 @@ streams incremental chunks to the controller."))
       (multiple-value-bind (output truncated full-path) (truncate-output id text)
         (when (and tool-call diff-text)
           (setf diff-text output output ""))
-        (send-frame
-         (make-json-object
+        (make-json-object
           "type" "result"
           "id" id
           "ok" (if ok t nil)
@@ -355,17 +374,91 @@ streams incremental chunks to the controller."))
           "truncated" (if truncated t nil)
           "fullOutputPath" (or full-path "")
           "package" (package-name (or *repl-package* (find-package '#:cl-ag-user)))
-          "cwd" (cwd)))))))
+          "cwd" (cwd))))))
 
-(defun interrupt-active-eval ()
-  "Interrupt the active evaluation thread without killing the REPL worker."
-  (bt:with-lock-held (*eval-lock*)
-    (when (and *eval-thread* (bt:thread-alive-p *eval-thread*))
+(defun interrupt-eval (target)
+  "Interrupt the evaluation started by request TARGET without stopping the image."
+  (let ((thread (bt:with-lock-held (*eval-lock*) (gethash target *eval-threads*))))
+    (when (and thread (bt:thread-alive-p thread))
       (ignore-errors
         (sb-thread:interrupt-thread
-         *eval-thread*
+         thread
          (lambda ()
            (error 'eval-interrupted :format-control "Evaluation interrupted.")))))))
+
+(defun context (&optional (session-id *session-id*))
+  "Return the context of SESSION-ID, by default the session whose evaluation is running: the
+list of message plists the controller sends the model. The controller reads it before each
+model call, adopts a changed one when it is well formed and reverts it otherwise."
+  (values (gethash session-id *contexts*)))
+
+(defun (setf context) (messages &optional (session-id *session-id*))
+  "Replace the context of SESSION-ID with the list MESSAGES."
+  (setf (gethash session-id *contexts*) messages))
+
+(defun context-reply (req)
+  "Return the context frame answering REQ: set-context stores the printed list in its
+\"context\" field; get-context returns the stored context printed readably, null when the
+session has none, or an error when it cannot be printed readably."
+  (let ((id (gethash "id" req))
+        (session (gethash "session" req)))
+    (with-standard-io-syntax
+      (let ((*read-eval* nil)
+            (*print-pretty* nil)
+            (*print-readably* t))
+        (if (equal (gethash "op" req) "set-context")
+            (progn (setf (context session) (read-from-string (gethash "context" req)))
+                   (make-json-object "type" "context" "id" id))
+            (multiple-value-bind (messages present) (gethash session *contexts*)
+              (handler-case
+                  (make-json-object "type" "context" "id" id
+                                    "context" (if present (prin1-to-string messages) 'null))
+                (error (condition)
+                  (make-json-object "type" "context" "id" id "context" 'null
+                                    "error" (princ-to-string condition))))))))))
+
+(defun call-controller (name &rest pairs)
+  "Send the controller a call frame naming function NAME with JSON argument PAIRS, wait for its
+reply, and return the reply's value; signal an error with the controller's message when refused."
+  (let ((id (bt:with-lock-held (*call-lock*)
+              (let ((id (incf *next-call-id*)))
+                (setf (gethash id *calls*) nil)
+                id))))
+    (unwind-protect
+         (progn
+           (send-frame (make-json-object "type" "call" "id" id "name" name
+                                         "arguments" (apply #'make-json-object pairs)))
+           (let ((reply (bt:with-lock-held (*call-lock*)
+                          (loop until (gethash id *calls*)
+                                do (bt:condition-wait *call-replied* *call-lock*))
+                          (gethash id *calls*))))
+             (if (gethash "ok" reply)
+                 (gethash "value" reply)
+                 (error "~a" (gethash "error" reply)))))
+      (bt:with-lock-held (*call-lock*)
+        (remhash id *calls*)))))
+
+(defun host-exit (argv &key cwd timeout)
+  "Run host program ARGV, a list of strings, through the controller, outside the sandbox and
+without a shell; shells are refused. In auto mode the controller's fixed denies and site
+approver judge the call; in bypassPermissions it runs unchecked. CWD defaults to the image's
+working directory and TIMEOUT to the controller's. Returns a plist with :OK, :EXIT-CODE,
+:TIMED-OUT, :OUTPUT, :TRUNCATED and :FULL-OUTPUT-PATH; signals an error when refused."
+  (let ((value (call-controller "host-exit" "argv" (coerce argv 'vector)
+                                "cwd" (or cwd (cwd)) "timeout" timeout)))
+    (list :ok (gethash "ok" value)
+          :exit-code (gethash "exitCode" value)
+          :timed-out (gethash "timedOut" value)
+          :output (gethash "output" value)
+          :truncated (gethash "truncated" value)
+          :full-output-path (gethash "fullOutputPath" value))))
+
+(defun mcp-call-tool (server tool &optional arguments)
+  "Call TOOL on configured MCP SERVER with ARGUMENTS, a JSON object hash table, through the
+controller, which holds the gateway key and judges mutating calls like a host exit. Returns the
+parsed JSON result; signals an error when refused."
+  (call-controller "mcp-call" "server" server "tool" tool
+                   "arguments" (or arguments (make-json-object))))
 
 (defun handle-request (req)
   "Dispatch one decoded NDJSON request hash table."
@@ -374,18 +467,28 @@ streams incremental chunks to the controller."))
     (cond
       ((member op '("eval" "tool") :test #'equal)
        (let ((code (or (gethash "code" req) ""))
-             (timeout (gethash "timeout" req)))
+             (timeout (gethash "timeout" req))
+             (session (gethash "session" req)))
          (bt:with-lock-held (*eval-lock*)
-           (setf *eval-thread*
+           (setf (gethash id *eval-threads*)
                  (bt:make-thread
                   (lambda ()
                     (unwind-protect
-                         (eval-request id code timeout :tool-call (when (equal op "tool") req))
+                         (send-frame (eval-request id code timeout
+                                                   :tool-call (when (equal op "tool") req)
+                                                   :session session))
                       (bt:with-lock-held (*eval-lock*)
-                        (setf *eval-thread* nil))))
+                        (remhash id *eval-threads*))))
                   :name "cl-ag-worker-eval")))))
       ((string= op "interrupt")
-       (interrupt-active-eval))
+       (interrupt-eval (gethash "target" req)))
+      ((member op '("get-context" "set-context") :test #'equal)
+       (send-frame (context-reply req)))
+      ((string= op "reply")
+       (bt:with-lock-held (*call-lock*)
+         (when (nth-value 1 (gethash id *calls*))
+           (setf (gethash id *calls*) req)
+           (bt:condition-notify *call-replied*))))
       ((string= op "state")
        (send-frame (make-json-object "type" "state" "id" id
                                      "pid" (posix:getpid)
