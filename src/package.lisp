@@ -1,15 +1,5 @@
 ;;;; -*- mode: lisp -*-
 
-(defpackage #:cl-ag-contain
-  (:use #:cl)
-  (:local-nicknames (#:posix #:sb-posix))
-  (:export #:main
-           #:run-spec-file
-           #:warm-up)
-  (:documentation "Pure-SBCL Linux namespace container helper (modeled on gushelco/cl/contain.lisp):
-private user/mount/PID/net/IPC/UTS/cgroup namespaces, read-only tmpfs root over a Guix store
-closure, locked nested user+mount namespace, and PID 1 signal forwarding."))
-
 (defpackage #:cl-ag-fs
   (:use #:cl)
   (:local-nicknames (#:posix #:sb-posix)
@@ -19,16 +9,11 @@ closure, locked nested user+mount namespace, and PID 1 signal forwarding."))
                     (#:json #:com.inuoe.jzon)
                     (#:diff #:diff))
   (:export #:fs-error
-           #:subprocess-forbidden
            #:protected-path-error
-           #:read-only-mode-error
-           #:network-forbidden-error
            #:eval-interrupted
-           #:*read-only-p*
            #:*default-policy-json*
            #:load-policy
            #:check-path
-           #:check-writable
            #:protected-path-p
            #:loopback-host-p
            #:internal-host-p
@@ -58,20 +43,18 @@ closure, locked nested user+mount namespace, and PID 1 signal forwarding."))
            #:mounts
            #:uname)
   (:documentation "Pure-SBCL helpers for file I/O, editing, POSIX filesystem
-traversal, parallel regex search, Linux /proc introspection, and runtime safety guards."))
+traversal, parallel regex search, Linux /proc introspection, and protected-path checks."))
 
 (defpackage #:cl-ag-worker
   (:use #:cl #:cl-ag-fs)
   (:local-nicknames (#:posix #:sb-posix)
-                    (#:sockets #:sb-bsd-sockets)
                     (#:json #:com.inuoe.jzon)
                     (#:bt #:bordeaux-threads)
                     (#:dissect #:dissect)
                     (#:gray #:trivial-gray-streams))
   (:export #:main
-           #:run-self-test
-           #:install-runtime-guards)
-  (:documentation "Persistent isolated NDJSON SBCL evaluator worker with zero-subprocess lockdown."))
+           #:run-self-test)
+  (:documentation "Persistent NDJSON SBCL evaluator worker, sandboxed by its Guix container's mounts and namespaces."))
 
 (defpackage #:cl-ag-user
   (:use #:cl #:cl-ag-fs #:arrow-macros)
