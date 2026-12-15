@@ -412,9 +412,15 @@ with per-request interrupts against the protocol worker PROC."
                           (return text))))))
       (sb-bsd-sockets:socket-close socket))))
 
+(defun check-slynk-double-close (port)
+  "Check through Slynk on PORT that closing a channel a second time, as Slynk does on a graceful
+Sly disconnect, is a no-op rather than an error."
+  (assert (search "(:ok \":CLOSED-TWICE"
+                  (slynk-eval port "(let ((c (make-instance 'slynk::channel :name \"probe\"))) (slynk::close-channel c) (handler-case (progn (slynk::close-channel c :force t) :closed-twice) (error () :second-close-failed)))"))))
+
 (defun check-slynk (binary root)
-  "Check that BINARY with --state-dir writes a Slynk port file and that Slynk evaluates in the
-same image as the NDJSON protocol."
+  "Check that BINARY with --state-dir writes a Slynk port file, that Slynk evaluates in the same
+image as the NDJSON protocol, and that a second close of a Slynk channel is harmless."
   (let* ((state (namestring (ensure-directories-exist (merge-pathnames "state/" root))))
          (proc (start-worker binary root "--state-dir" state)))
     (unwind-protect
@@ -424,7 +430,8 @@ same image as the NDJSON protocol."
              (assert (gethash "ok" (eval-code proc 1 "(defparameter *probe* 41)")))
              (assert (search "(:ok \"42 " (slynk-eval port "(1+ cl-ag-user::*probe*)")))
              (assert (search ":ok" (slynk-eval port "(defparameter cl-ag-user::*from-sly* 7)")))
-             (assert (equal '("7") (gethash "values" (eval-code proc 2 "*from-sly*")))))
+             (assert (equal '("7") (gethash "values" (eval-code proc 2 "*from-sly*"))))
+             (check-slynk-double-close port))
            (assert (equal '("T") (gethash "values"
                                           (eval-code proc 3 "(every (lambda (m) (member m *modules* :test #'string=)) '(\"SLYNK/ARGLISTS\" \"SLYNK/FANCY-INSPECTOR\" \"SLYNK/PACKAGE-FU\" \"SLYNK/MREPL\" \"SLYNK/TRACE-DIALOG\" \"SLYNK/STICKERS\" \"SLYNK/INDENTATION\"))"))))
            (send-json proc '(("id" . 4) ("op" . "quit")))
