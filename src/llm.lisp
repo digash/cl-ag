@@ -348,7 +348,7 @@ Retries only transient failures before any text or thought delta has been emitte
                (handler-case
                    (multiple-value-bind (body-or-stream status)
                        (http-post-json url payload
-                                       :bearer-token (required-api-key (llm-key-variable backend))
+                                       :bearer-token (openai-bearer-token (llm-key-variable backend))
                                        :want-stream t
                                        :read-timeout (llm-read-timeout backend))
                      (when (and (integerp status) (>= status 400))

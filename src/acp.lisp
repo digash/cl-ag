@@ -152,6 +152,12 @@ over stdio or a controller socket connection."))
            (json-object "name" "mcp"
                         "description" "List MCP servers and their login state, or log in to one with OAuth."
                         "input" (json-object "hint" "optional: login NAME"))
+           (json-object "name" "login"
+                        "description" "Sign in with ChatGPT to use the OpenAI models on your ChatGPT plan."
+                        "input" (json-object "hint" "openai"))
+           (json-object "name" "logout"
+                        "description" "Remove the stored ChatGPT sign-in; OpenAI requests use the API key again."
+                        "input" (json-object "hint" "openai"))
            (json-object "name" "reset"
                         "description" "Clear this session's conversation and its context in the image.")
            (json-object "name" "help"
@@ -724,11 +730,36 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
              (t
               (say "Usage: /mcp, or /mcp login NAME."))))
          t))
+      ((or (string= trimmed "/login") (uiop:string-prefix-p "/login " trimmed)
+           (string= trimmed "/logout") (uiop:string-prefix-p "/logout " trimmed))
+       (let ((words (remove "" (uiop:split-string trimmed :separator '(#\Space #\Tab)) :test #'string=)))
+         (flet ((say (text)
+                  "Send TEXT to the session as an agent message."
+                  (acp-send-update server (session-id session)
+                                   (json-object "sessionUpdate" "agent_message_chunk"
+                                                "content" (json-object "type" "text" "text" text)))))
+           (cond
+             ((equal words '("/login" "openai"))
+              (handler-case
+                  (progn
+                    (chatgpt-login :on-url (lambda (url)
+                                             (say (format nil "Sign in with ChatGPT in the browser. If it does not open, visit:~%~a~%"
+                                                          url))
+                                             (open-in-browser url)))
+                    (say "Signed in with ChatGPT; OpenAI models use your ChatGPT plan."))
+                (error (condition)
+                  (say (format nil "Sign in with ChatGPT failed: ~a" condition)))))
+             ((equal words '("/logout" "openai"))
+              (store-chatgpt-credential nil)
+              (say "Removed the ChatGPT sign-in; OpenAI models use OPENAI_API_KEY."))
+             (t
+              (say "Usage: /login openai, or /logout openai."))))
+         t))
       ((string= trimmed "/help")
        (acp-send-update server (session-id session)
                         (json-object "sessionUpdate" "agent_message_chunk"
                                      "content" (json-object "type" "text"
-                                                            "text" "Commands: /mode [auto|bypassPermissions], /model <id>, /effort <level>, /compact [instructions], /autocompact [on|off|toggle], /skill:<name>, /usage [all], /mcp [login NAME], /status, /reset, /help")))
+                                                            "text" "Commands: /mode [auto|bypassPermissions], /model <id>, /effort <level>, /compact [instructions], /autocompact [on|off|toggle], /skill:<name>, /usage [all], /mcp [login NAME], /login openai, /logout openai, /status, /reset, /help")))
        t)
       (t nil))))
 
