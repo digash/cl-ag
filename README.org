@@ -61,7 +61,7 @@ for files, =lisp= for evaluation in the Lisp image with a timeout of up to
 86,400 seconds, and =mcp_search= and =mcp_call= for configured MCP servers.
 There is no shell tool. Host programs that need credentials or host state,
 such as =git push=, go through =host-exit=, which takes an argv list and
-refuses shell interpreters, including =env sh= and =busybox sh=. The file
+refuses shell interpreters such as =sh= and =bash=. The file
 tools run in the Lisp image, on the same functions a human calls there.
 
 There are two permission modes and no human approval prompt.
