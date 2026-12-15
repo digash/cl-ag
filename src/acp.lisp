@@ -1014,6 +1014,14 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
              (acp-send-result server id
                               (json-object "outcome"
                                            (if injected "injected" "promptRequired")))))))
+      ((equal method "_image/kill")
+       (let ((reason (if *worker-client*
+                         (worker-dump *worker-client* :restart nil)
+                         "The image is not running.")))
+         (when *worker-client*
+           (worker-close *worker-client*))
+         (acp-send-result server id (json-object "dumped" (null reason) "reason" (or reason "")))
+         (stop-controller)))
       ((equal method "session/list")
        (acp-send-result server id (acp-list-sessions-payload server params)))
       ((equal method "session/set_mode")
@@ -1179,9 +1187,9 @@ true, or return NIL when another process holds it."
 
 (defun start-controller (cwd &key llm-factory worker)
   "Become the controller of the project at CWD: take its lock, make WORKER (by default a new
-WORKER-CLIENT) the project's image and start it, and serve each connection to the project's
-controller socket as one ACP client in its own thread. Returns the accepting thread, or NIL when
-another controller holds the project."
+WORKER-CLIENT) the project's image and start it, dump it whenever it is idle, and serve each
+connection to the project's controller socket as one ACP client in its own thread. Returns the
+accepting thread, or NIL when another controller holds the project."
   (let* ((project (fs:realpath-resolve cwd))
          (state (worker-state-directory project))
          (worker (or worker (make-instance 'worker-client :cwd project))))
@@ -1193,6 +1201,7 @@ another controller holds the project."
                             (format *error-output* "~a~%" condition)
                             (finish-output *error-output*))))
                       :name "cl-ag-image-start")
+      (bt:make-thread (lambda () (dump-when-idle worker)) :name "cl-ag-idle-dump")
       (let ((path (controller-socket-path state))
             (listener (make-instance 'sb-bsd-sockets:local-socket :type :stream)))
         (when (probe-file path)
@@ -1227,6 +1236,26 @@ controller.log."
                       :output (format nil "~a/controller.log" state-dir)
                       :if-output-exists :append
                       :error :output))
+
+(defun stop-controller ()
+  "End the controller process at once, after its image has stopped."
+  (sb-ext:exit :code 0 :abort t))
+
+(defun kill-controller (cwd)
+  "Ask the controller of the project at CWD, over its socket, to dump the image and stop with
+it. Returns the decoded JSON-RPC reply, or NIL when no controller answers."
+  (let ((socket (connect-controller (worker-state-directory (fs:realpath-resolve cwd)))))
+    (when socket
+      (let ((stream (socket-stream socket)))
+        (unwind-protect
+             (progn
+               (write-line (json:stringify (json-object "jsonrpc" "2.0" "id" 1
+                                                        "method" "_image/kill"))
+                           stream)
+               (finish-output stream)
+               (json:parse (read-line stream)))
+          (close stream)
+          (sb-bsd-sockets:socket-close socket))))))
 
 (defun copy-lines (from to)
   "Copy lines from stream FROM to stream TO, flushing each, until FROM ends or either fails."
