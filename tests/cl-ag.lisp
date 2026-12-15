@@ -519,6 +519,274 @@ configured server, and gateway-key pinning."
             (sb-posix:setenv "CL_AG_GATEWAY_KEY" old-key 1)
             (sb-posix:unsetenv "CL_AG_GATEWAY_KEY"))))))
 
+(defun browser-get (url)
+  "GET URL over a loopback socket as a browser would and return the response's status line."
+  (let* ((uri (quri:uri url))
+         (socket (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
+    (sb-bsd-sockets:socket-connect socket #(127 0 0 1) (quri:uri-port uri))
+    (let ((stream (sb-bsd-sockets:socket-make-stream socket :input t :output t
+                                                            :element-type 'character
+                                                            :buffering :full)))
+      (unwind-protect
+           (progn
+             (format stream "GET ~a~@[?~a~] HTTP/1.1~c~cHost: localhost~c~c~c~c"
+                     (quri:uri-path uri) (quri:uri-query uri)
+                     #\Return #\Newline #\Return #\Newline #\Return #\Newline)
+             (finish-output stream)
+             (string-right-trim '(#\Return) (read-line stream)))
+        (close stream)))))
+
+(defun base64url-sha256 (text)
+  "Return the unpadded base64url SHA-256 of TEXT, computed from standard base64."
+  (string-right-trim
+   "="
+   (substitute #\_ #\/ (substitute #\- #\+ (cl-base64:usb8-array-to-base64-string
+                                            (ironclad:digest-sequence
+                                             :sha256 (sb-ext:string-to-octets text)))))))
+
+(defun check-mcp-oauth (root)
+  "Verify MCP OAuth login against a fake authorization server and MCP server: discovery from a
+401's resource_metadata and from the well-known fallback, public client registration, PKCE,
+the callback's state check, token exchange, the 0600 credentials file, the bearer precedence,
+refresh on expiry and on 401, the run-login error, and the /mcp command."
+  (let* ((dir (string-right-trim "/" (namestring root)))
+         (home (format nil "~a/oauth-home" dir))
+         (cfg-path (format nil "~a/mcp-oauth.json" dir))
+         (jira-url "https://mcp.example.test/team/jira/mcp")
+         (wiki-url "https://mcp.example.test/team/wiki/mcp")
+         (issuer "https://auth.example.test")
+         (old-home (sb-posix:getenv "HOME"))
+         (old-key (sb-posix:getenv "JIRA_KEY"))
+         (valid nil)
+         (challenge nil)
+         (registered nil)
+         (token-requests nil)
+         (probes nil)
+         (sent nil)
+         (pages nil)
+         (refreshes (list "refresh-1" "access-2" "refresh-2"
+                          "refresh-2" "access-3" "refresh-3")))
+    (write-text cfg-path
+                (json:stringify
+                 (cl-ag:json-object
+                  "mcpServers"
+                  (cl-ag:json-object
+                   "jira" (cl-ag:json-object "url" jira-url "tokenVariable" "JIRA_KEY")
+                   "wiki" (cl-ag:json-object "url" wiki-url)))))
+    (labels ((reply (object &optional (status 200) headers)
+               "Return OBJECT as a JSON response with STATUS and HEADERS."
+               (values (json:stringify object) status headers))
+             (fake (url &key method headers body &allow-other-keys)
+               "Serve the fake MCP servers and authorization server."
+               (let ((auth (cdr (assoc "Authorization" headers :test #'string-equal))))
+                 (cond
+                   ((member url (list jira-url wiki-url) :test #'string=)
+                    (push (cons url auth) sent)
+                    (unless auth (push url probes))
+                    (if (and valid (equal auth (format nil "Bearer ~a" valid)))
+                        (let* ((req (json:parse body))
+                               (id (gethash "id" req)))
+                          (if id
+                              (reply (cl-ag:json-object "jsonrpc" "2.0" "id" id
+                                                        "result" (cl-ag:json-object "tools" (vector)
+                                                                                    "token" valid)))
+                              (values "" 202 nil)))
+                        (values "unauthorized" 401
+                                (list (cons "www-authenticate"
+                                            (if (string= url jira-url)
+                                                (format nil "Bearer resource_metadata=\"~a/.well-known/oauth-protected-resource/team/jira/mcp\"" issuer)
+                                                "Bearer error=\"invalid_token\""))))))
+                   ((member url (list (format nil "~a/.well-known/oauth-protected-resource/team/jira/mcp" issuer)
+                                      "https://mcp.example.test/.well-known/oauth-protected-resource/team/wiki/mcp")
+                            :test #'string=)
+                    (assert (eq :get method))
+                    (reply (cl-ag:json-object "resource" (if (search "jira" url) jira-url wiki-url)
+                                              "authorization_servers" (vector issuer)
+                                              "scopes_supported" (vector "openid" "profile" "email" "offline_access")
+                                              "bearer_methods_supported" (vector "header"))))
+                   ((string= url (format nil "~a/.well-known/oauth-authorization-server" issuer))
+                    (reply (cl-ag:json-object "issuer" issuer
+                                              "authorization_endpoint" (format nil "~a/oauth/authorize" issuer)
+                                              "token_endpoint" (format nil "~a/oauth/token" issuer)
+                                              "registration_endpoint" (format nil "~a/oauth/register" issuer)
+                                              "grant_types_supported" (vector "authorization_code" "refresh_token")
+                                              "code_challenge_methods_supported" (vector "S256")
+                                              "token_endpoint_auth_methods_supported" (vector "none")
+                                              "response_types_supported" (vector "code"))))
+                   ((string= url (format nil "~a/oauth/register" issuer))
+                    (let ((req (json:parse body)))
+                      (push req registered)
+                      (reply (cl-ag:json-object "client_id" (format nil "client-~d" (length registered))
+                                                "redirect_uris" (gethash "redirect_uris" req))
+                             201)))
+                   ((string= url (format nil "~a/oauth/token" issuer))
+                    (assert (search "x-www-form-urlencoded"
+                                    (cdr (assoc "Content-Type" headers :test #'string-equal))))
+                    (let* ((form (quri:url-decode-params body))
+                           (field (lambda (name) (cdr (assoc name form :test #'string=)))))
+                      (push form token-requests)
+                      (assert (equal jira-url (funcall field "resource")))
+                      (cond
+                        ((equal (funcall field "grant_type") "authorization_code")
+                         (assert (equal "code-1" (funcall field "code")))
+                         (assert (equal challenge (base64url-sha256 (funcall field "code_verifier"))))
+                         (assert (<= 43 (length (funcall field "code_verifier")) 128))
+                         (assert (equal (format nil "client-~d" (length registered)) (funcall field "client_id")))
+                         (assert (equal (aref (gethash "redirect_uris" (first registered)) 0)
+                                        (funcall field "redirect_uri")))
+                         (setf valid "access-1")
+                         (reply (cl-ag:json-object "access_token" "access-1" "token_type" "Bearer"
+                                                   "expires_in" 3600 "refresh_token" "refresh-1")))
+                        ((and (equal (funcall field "grant_type") "refresh_token")
+                              (equal (funcall field "refresh_token") (first refreshes)))
+                         (destructuring-bind (old access new &rest more) refreshes
+                           (declare (ignore old))
+                           (setf refreshes more
+                                 valid access)
+                           (reply (cl-ag:json-object "access_token" access "token_type" "Bearer"
+                                                     "expires_in" 3600 "refresh_token" new))))
+                        (t (reply (cl-ag:json-object "error" "invalid_grant") 400)))))
+                   (t (values "not found" 404 nil)))))
+             (browse (url &key (state nil state-p))
+               "Act as the browser for authorization URL URL: check its parameters, then request a
+stray path and the callback, with STATE in place of the real state when given."
+               (let* ((params (quri:uri-query-params (quri:uri url)))
+                      (param (lambda (name) (cdr (assoc name params :test #'string=))))
+                      (redirect (funcall param "redirect_uri")))
+                 (assert (uiop:string-prefix-p (format nil "~a/oauth/authorize?" issuer) url))
+                 (assert (equal "code" (funcall param "response_type")))
+                 (assert (equal "S256" (funcall param "code_challenge_method")))
+                 (assert (equal jira-url (funcall param "resource")))
+                 (assert (equal "openid profile email offline_access" (funcall param "scope")))
+                 (assert (equal (format nil "client-~d" (length registered)) (funcall param "client_id")))
+                 (assert (cl-ppcre:scan "^http://localhost:\\d+/callback$" redirect))
+                 (assert (<= 43 (length (funcall param "state"))))
+                 (setf challenge (funcall param "code_challenge"))
+                 (bt:make-thread
+                  (lambda ()
+                    (push (browser-get (format nil "~a/favicon.ico" (subseq redirect 0 (search "/callback" redirect))))
+                          pages)
+                    (push (browser-get (format nil "~a?code=code-1&state=~a" redirect
+                                               (quri:url-encode (if state-p state (funcall param "state")))))
+                          pages))))))
+      (sb-posix:setenv "HOME" home 1)
+      (sb-posix:setenv "JIRA_KEY" "static-key" 1)
+      (unwind-protect
+           (let* ((mgr (cl-ag:load-mcp-config cfg-path))
+                  (jira (gethash "jira" (cl-ag::mcp-servers mgr)))
+                  (wiki (gethash "wiki" (cl-ag::mcp-servers mgr)))
+                  (credentials (format nil "~a/.config/cl-ag/.credentials.json" home))
+                  (key (format nil "jira|~a" (subseq (cl-ag::sha256-hex jira-url) 0 16)))
+                  (cl-ag:*mcp-manager* mgr)
+                  (cl-ag:*http-request-fn* #'fake))
+             (flet ((login-error-p (name)
+                      "Return true when calling NAME fails telling the user to run /mcp login NAME."
+                      (handler-case (progn (cl-ag:mcp-call-tool mgr name "search" (cl-ag:json-object)) nil)
+                        (cl-ag:cl-ag-error (condition)
+                          (search (format nil "run /mcp login ~a" name) (princ-to-string condition)))))
+                    (call-token ()
+                      "Call a tool on jira and return the token the fake server saw."
+                      (gethash "token" (cl-ag:mcp-call-tool mgr "jira" "search" (cl-ag:json-object))))
+                    (entry ()
+                      "Return jira's stored mcpOAuth entry."
+                      (cl-ag::json-get (json:parse (uiop:read-file-string credentials)) "mcpOAuth" key)))
+               (assert (login-error-p "jira"))
+               (assert (equal "Bearer static-key" (cdr (first sent))))
+               (assert (string= "not logged in" (cl-ag::mcp-oauth-state jira)))
+               (assert (string= "https://mcp.example.test/.well-known/oauth-protected-resource/team/wiki/mcp"
+                                (cl-ag::well-known-url wiki-url "oauth-protected-resource")))
+               (assert (equal wiki-url (gethash "resource" (cl-ag::mcp-oauth-resource-metadata wiki))))
+               (let ((err (handler-case (cl-ag::mcp-oauth-login jira :on-url (constantly nil) :timeout 1)
+                            (cl-ag:cl-ag-error (condition) (princ-to-string condition)))))
+                 (assert (search "No browser callback within 1 seconds" err)))
+               (let* ((thread nil)
+                      (err (handler-case
+                               (cl-ag::mcp-oauth-login jira :on-url (lambda (url) (setf thread (browse url :state "forged"))))
+                             (cl-ag:cl-ag-error (condition) (princ-to-string condition)))))
+                 (bt:join-thread thread)
+                 (assert (search "state does not match" err))
+                 (assert (equal '("HTTP/1.1 400 Bad Request" "HTTP/1.1 404 Not Found") pages))
+                 (assert (null token-requests))
+                 (assert (not (probe-file credentials))))
+               (setf pages nil)
+               (let ((thread nil))
+                 (assert (eq t (cl-ag::mcp-oauth-login jira :on-url (lambda (url) (setf thread (browse url))))))
+                 (bt:join-thread thread))
+               (assert (equal '("HTTP/1.1 200 OK" "HTTP/1.1 404 Not Found") pages))
+               (assert (member jira-url probes :test #'string=))
+               (let ((req (first registered)))
+                 (assert (equal "none" (gethash "token_endpoint_auth_method" req)))
+                 (assert (equal '("authorization_code" "refresh_token")
+                                (coerce (gethash "grant_types" req) 'list)))
+                 (assert (equal '("code") (coerce (gethash "response_types" req) 'list))))
+               (assert (= #o600 (logand #o777 (sb-posix:stat-mode (sb-posix:stat credentials)))))
+               (assert (equal '(".credentials.json")
+                              (mapcar #'file-namestring
+                                      (uiop:directory-files (format nil "~a/.config/cl-ag/" home)))))
+               (let ((entry (entry)))
+                 (assert (equal '("accessToken" "clientId" "expiresAt" "issuer" "redirectUri"
+                                  "refreshToken" "serverName" "serverUrl")
+                                (sort (loop for k being the hash-keys of entry collect k) #'string<)))
+                 (assert (equal "access-1" (gethash "accessToken" entry)))
+                 (assert (equal "refresh-1" (gethash "refreshToken" entry)))
+                 (assert (equal "client-3" (gethash "clientId" entry)))
+                 (assert (equal issuer (gethash "issuer" entry)))
+                 (assert (equal "jira" (gethash "serverName" entry)))
+                 (assert (equal jira-url (gethash "serverUrl" entry)))
+                 (assert (> (gethash "expiresAt" entry) (* 1000 (- (get-universal-time) 2208988800)))))
+               (assert (string= "logged in" (cl-ag::mcp-oauth-state jira)))
+               (assert (equal "access-1" (call-token)))
+               (assert (equal "Bearer access-1" (cdr (first sent))))
+               (let ((entry (entry)))
+                 (setf (gethash "expiresAt" entry) 0)
+                 (cl-ag::store-mcp-credential jira entry))
+               (assert (string= "access token expired, refresh token stored" (cl-ag::mcp-oauth-state jira)))
+               (assert (equal "access-2" (call-token)))
+               (assert (equal "refresh_token" (cdr (assoc "grant_type" (first token-requests) :test #'string=))))
+               (assert (equal "client-3" (cdr (assoc "client_id" (first token-requests) :test #'string=))))
+               (assert (equal "refresh-2" (gethash "refreshToken" (entry))))
+               (setf valid "revoked")
+               (assert (equal "access-3" (call-token)))
+               (assert (equal "access-3" (gethash "accessToken" (entry))))
+               (setf valid "revoked")
+               (assert (login-error-p "jira"))
+               (assert (null (entry)))
+               (assert (login-error-p "jira"))
+               (let* ((out (make-string-output-stream))
+                      (server (make-instance 'cl-ag::acp-server :input (make-string-input-stream "")
+                                                                :output out))
+                      (session (cl-ag:make-session :cwd dir :model "gpt-6.2-sol")))
+                 (flet ((command (text)
+                          "Run slash command TEXT and return the agent message text it sent."
+                          (assert (cl-ag::acp-handle-slash-command server session text))
+                          (format nil "~{~a~}"
+                                  (loop for frame in (parse-acp-frames (get-output-stream-string out))
+                                        collect (or (cl-ag::json-get frame "params" "update" "content" "text") "")))))
+                   (let ((listing (command "/mcp")))
+                     (assert (search (format nil "- jira (~a): not logged in" jira-url) listing))
+                     (assert (search (format nil "- wiki (~a): not logged in" wiki-url) listing)))
+                   (assert (search "Unknown MCP server: nope." (command "/mcp login nope")))
+                   (assert (search "Usage: /mcp" (command "/mcp logout jira")))
+                   (let ((thread nil)
+                         (opened nil))
+                     (setf refreshes nil registered nil)
+                     (sb-int:encapsulate 'cl-ag::open-in-browser 'test
+                                         (lambda (function url)
+                                           (declare (ignore function))
+                                           (setf opened url
+                                                 thread (browse url))))
+                     (unwind-protect
+                          (let ((text (command "/mcp login jira")))
+                            (bt:join-thread thread)
+                            (assert (search opened text))
+                            (assert (search "Logged in to jira." text))
+                            (assert (not (search "access-1" text))))
+                       (sb-int:unencapsulate 'cl-ag::open-in-browser 'test)))
+                   (assert (search "jira (https://mcp.example.test/team/jira/mcp): logged in" (command "/mcp")))
+                   (assert (equal "access-1" (call-token)))))))
+        (if old-home (sb-posix:setenv "HOME" old-home 1) (sb-posix:unsetenv "HOME"))
+        (if old-key (sb-posix:setenv "JIRA_KEY" old-key 1) (sb-posix:unsetenv "JIRA_KEY"))))))
+
 (defun parse-acp-frames (output-string)
   "Parse newline-delimited JSON frames from OUTPUT-STRING into a list of hash tables."
   (mapcar #'json:parse
@@ -1843,6 +2111,7 @@ one is announced to the other, and the image outlives every client."
            (check-kernel-hooks-recursion-and-session root)
            (check-mcp-client root)
            (check-mcp-server-token root)
+           (check-mcp-oauth root)
            (check-acp-server root)
            (check-acp-extended-features root)
            (check-acp-and-session-stability root)

@@ -50,7 +50,7 @@ cl-ag --acp
 
 New sessions default to =gpt-6.2-sol=. Use =/model= followed by an ID to
 switch providers, =/usage= for the session and =/usage all= for saved
-sessions. The next request includes the session's prior messages.
+sessions, and =/mcp= for the MCP servers' logins. The next request includes the session's prior messages.
 Set =CL_AG_MODELS_FILE= or create =~/.config/cl-ag/models.json= for a
 custom catalog. Each entry in =providers.openai.models= or
 =providers.anthropic.models= has an =id= and optional =name=, =reasoning=,
@@ -92,6 +92,64 @@ bearer token, and no other server is sent it. The variable is removed from
 the image's environment and from host programs', so only the controller
 holds it. A server without one gets the gateway key when it is on the
 gateway's host, and no token otherwise.
+
+** OAuth login
+
+A server behind OAuth is logged in to from a session, as Claude Code does
+it. =/mcp= lists the configured servers with their login state; =/mcp login
+NAME= logs in to one:
+
+1. An unauthenticated request to the server answers HTTP 401; the
+   =resource_metadata= URL in its =WWW-Authenticate= header, or else
+   =/.well-known/oauth-protected-resource= with and then without the
+   server's path, gives the protected resource metadata (RFC 9728) and its
+   authorization server, whose metadata comes from
+   =/.well-known/oauth-authorization-server= (RFC 8414).
+2. On each login cl-ag registers itself as a public client (RFC 7591, no
+   client secret) with the redirect URI =http://localhost:PORT/callback=,
+   =PORT= being a free port it listens on at =127.0.0.1=.
+3. It opens the authorization URL with =xdg-open= and prints it in the
+   session. The URL carries a PKCE S256 challenge, a random state, the
+   server URL as =resource= (RFC 8707) and the resource's
+   =scopes_supported= as =scope=.
+4. The browser returns to the callback, which checks the state and shows a
+   page saying the tab can be closed. cl-ag waits up to 5 minutes for it,
+   exchanges the code at the token endpoint and reports the result.
+
+The access token is then sent as =Authorization: Bearer= to that server. It
+takes precedence over the server's =tokenVariable=, which takes precedence
+over the gateway key. When the token has expired, or the server answers 401,
+and a refresh token is stored, cl-ag refreshes it and retries once; a refresh
+the token endpoint refuses removes the login. A server that answers 401 with
+resource metadata and has no usable token fails with an error saying to run
+=/mcp login NAME=.
+
+The controller, outside the sandbox, keeps the logins in
+=~/.config/cl-ag/.credentials.json=, mode 0600, mirroring Claude Code's
+=~/.claude/.credentials.json=. It writes a temporary file in the same
+directory and renames it into place. The image sees the file read-only, like
+the rest of the home directory. Each server's entry is keyed by its
+name, a bar and the first 16 hex digits of the SHA-256 of its URL:
+
+#+begin_src json
+{
+  "mcpOAuth": {
+    "jira|0123456789abcdef": {
+      "serverName": "jira",
+      "serverUrl": "https://mcp.example.com/jira/mcp",
+      "clientId": "...",
+      "issuer": "https://mcp.example.com",
+      "redirectUri": "http://localhost:43123/callback",
+      "accessToken": "...",
+      "refreshToken": "...",
+      "expiresAt": 1797300000000
+    }
+  }
+}
+#+end_src
+
+=expiresAt= is in milliseconds since the Unix epoch, present when the token
+endpoint gives =expires_in=; =refreshToken= is present when one is issued.
 
 cl-mcp runs as a standalone service. Start its HTTP server with a token
 taken from the variable, from its own SBCL:

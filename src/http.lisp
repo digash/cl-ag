@@ -127,6 +127,17 @@ returning (VALUES BODY-OR-STREAM STATUS RESPONSE-HEADERS).")
          :read-timeout read-timeout
          :ca-path (ca-bundle-path)))))
 
+(defun http-request (url &key (method :get) headers body)
+  "Send METHOD to URL with HEADERS and string BODY through *HTTP-REQUEST-FN* or Dexador and
+return (VALUES BODY STATUS HEADERS); an HTTP error status is returned, not signalled."
+  (if *http-request-fn*
+      (funcall *http-request-fn* url :method method :headers headers :body body
+                                     :stream nil :read-timeout 60)
+      (handler-bind ((dex:http-request-failed #'dex:ignore-and-continue))
+        (dex:request url :method method :headers headers :content body
+                         :keep-alive nil :use-connection-pool nil
+                         :connect-timeout 15 :read-timeout 60 :ca-path (ca-bundle-path)))))
+
 (defun read-sse-events (stream on-event &key cancel-check)
   "Read Server-Sent Events from character STREAM, invoking ON-EVENT with (EVENT-TYPE DATA).
 Stops cleanly at EOF, on data \"[DONE]\", or when CANCEL-CHECK returns true."

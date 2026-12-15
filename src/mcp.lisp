@@ -79,11 +79,6 @@
                                    (error () nil)))))
          last-json)))))
 
-(defun mcp-error-status (condition)
-  "Return the integer HTTP status from Dexador CONDITION, or NIL."
-  (let ((status (ignore-errors (uiop:symbol-call '#:dexador '#:response-status condition))))
-    (when (integerp status) status)))
-
 (defun mcp-bearer-token (url)
   "Return the gateway key for an MCP server at URL only when URL's host is the gateway host,
 so the key never reaches any other server; otherwise NIL."
@@ -93,12 +88,14 @@ so the key never reaches any other server; otherwise NIL."
       (uiop:getenvp *gateway-key-variable*))))
 
 (defun mcp-server-bearer-token (server)
-  "Return the value of SERVER's TOKEN-VARIABLE when it has one, so that token goes to SERVER
-alone; otherwise the gateway key as MCP-BEARER-TOKEN allows it."
-  (let ((variable (mcp-server-token-variable server)))
-    (if variable
-        (uiop:getenvp variable)
-        (mcp-bearer-token (mcp-server-url server)))))
+  "Return SERVER's OAuth access token when one is usable; else the value of its TOKEN-VARIABLE
+when it has one, so that token goes to SERVER alone; otherwise the gateway key as
+MCP-BEARER-TOKEN allows it."
+  (or (mcp-oauth-access-token server)
+      (let ((variable (mcp-server-token-variable server)))
+        (if variable
+            (uiop:getenvp variable)
+            (mcp-bearer-token (mcp-server-url server))))))
 
 (defun mcp-token-variables ()
   "Return the TOKEN-VARIABLE names of the servers in *MCP-MANAGER*, or in the MCP configuration
@@ -106,9 +103,17 @@ when no manager is loaded."
   (loop for server being the hash-values of (mcp-servers (or *mcp-manager* (load-mcp-config)))
         when (mcp-server-token-variable server) collect it))
 
-(defun mcp-rpc (manager server method &key params notification (allow-reinit t))
+(defun mcp-initialize-params ()
+  "Return the params of cl-ag's MCP initialize request."
+  (json-object "protocolVersion" "2025-03-26"
+               "capabilities" (json-object)
+               "clientInfo" (json-object "name" "cl-ag" "version" "0.1.0")))
+
+(defun mcp-rpc (manager server method &key params notification (allow-reinit t) (allow-refresh t))
   "Send one Streamable HTTP JSON-RPC 2.0 request or notification to MCP SERVER.
-Automatically re-initializes and retries once on HTTP 404 when a session id has expired."
+Automatically re-initializes and retries once on HTTP 404 when a session id has expired. On HTTP
+401 it refreshes SERVER's OAuth token and retries once when a refresh token is stored; otherwise,
+when the 401 names resource metadata, the error tells the user to run /mcp login."
   (let* ((had-session-p (not (null (mcp-server-session-id server))))
          (req-id (unless notification
                    (bt:with-lock-held ((mcp-lock manager))
@@ -129,51 +134,49 @@ Automatically re-initializes and retries once on HTTP 404 when a session id has 
              (ensure-mcp-initialized manager server)
              (mcp-rpc manager server method
                       :params params :notification notification :allow-reinit nil)))
-      (handler-case
-          (multiple-value-bind (body status resp-headers)
-              (http-post-json (mcp-server-url server) payload
-                              :headers headers
-                              :bearer-token (mcp-server-bearer-token server)
-                              :read-timeout 60)
-            (let ((sid (extract-header-ci resp-headers "mcp-session-id")))
-              (when (and sid (plusp (length sid)))
-                (setf (mcp-server-session-id server) sid)))
-            (when (and (eql status 404) allow-reinit had-session-p
-                       (not (string= method "initialize")))
-              (return-from mcp-rpc (reinit-and-retry)))
-            (when (and (integerp status) (>= status 400))
-              (error 'cl-ag-error
-                     :format-control "MCP ~a (~a) HTTP ~d: ~a"
-                     :format-arguments (list (mcp-server-name server) method status body)))
-            (unless notification
-              (let ((resp (parse-mcp-http-body body)))
-                (unless (hash-table-p resp)
-                  (error 'cl-ag-error
-                         :format-control "MCP ~a returned invalid JSON-RPC response."
-                         :format-arguments (list (mcp-server-name server))))
-                (when (gethash "error" resp)
-                  (error 'cl-ag-error
-                         :format-control "MCP ~a error: ~a"
-                         :format-arguments (list (mcp-server-name server)
-                                                 (or (json-get resp "error" "message")
-                                                     (json:stringify (gethash "error" resp))))))
-                (gethash "result" resp))))
-        (error (condition)
-          (if (and (eql (mcp-error-status condition) 404)
-                   allow-reinit
-                   had-session-p
+      (multiple-value-bind (body status resp-headers)
+          (handler-bind ((dex:http-request-failed #'dex:ignore-and-continue))
+            (http-post-json (mcp-server-url server) payload
+                            :headers headers
+                            :bearer-token (mcp-server-bearer-token server)
+                            :read-timeout 60))
+        (let ((sid (extract-header-ci resp-headers "mcp-session-id")))
+          (when (and sid (plusp (length sid)))
+            (setf (mcp-server-session-id server) sid)))
+        (when (and (eql status 404) allow-reinit had-session-p
                    (not (string= method "initialize")))
-              (reinit-and-retry)
-              (error condition)))))))
+          (return-from mcp-rpc (reinit-and-retry)))
+        (when (eql status 401)
+          (when (and allow-refresh (refresh-mcp-credential server))
+            (return-from mcp-rpc
+              (mcp-rpc manager server method :params params :notification notification
+                                             :allow-reinit allow-reinit :allow-refresh nil)))
+          (when (resource-metadata-url (extract-header-ci resp-headers "www-authenticate"))
+            (error 'cl-ag-error
+                   :format-control "MCP server ~a requires login: run /mcp login ~a."
+                   :format-arguments (list (mcp-server-name server) (mcp-server-name server)))))
+        (when (and (integerp status) (>= status 400))
+          (error 'cl-ag-error
+                 :format-control "MCP ~a (~a) HTTP ~d: ~a"
+                 :format-arguments (list (mcp-server-name server) method status body)))
+        (unless notification
+          (let ((resp (parse-mcp-http-body body)))
+            (unless (hash-table-p resp)
+              (error 'cl-ag-error
+                     :format-control "MCP ~a returned invalid JSON-RPC response."
+                     :format-arguments (list (mcp-server-name server))))
+            (when (gethash "error" resp)
+              (error 'cl-ag-error
+                     :format-control "MCP ~a error: ~a"
+                     :format-arguments (list (mcp-server-name server)
+                                             (or (json-get resp "error" "message")
+                                                 (json:stringify (gethash "error" resp))))))
+            (gethash "result" resp)))))))
 
 (defun ensure-mcp-initialized (manager server)
   "Lazily initialize MCP SERVER and cache its tools list."
   (unless (mcp-server-initialized-p server)
-    (mcp-rpc manager server "initialize"
-             :params (json-object "protocolVersion" "2025-03-26"
-                                  "capabilities" (json-object)
-                                  "clientInfo" (json-object "name" "cl-ag" "version" "0.1.0"))
-             :allow-reinit nil)
+    (mcp-rpc manager server "initialize" :params (mcp-initialize-params) :allow-reinit nil)
     (ignore-errors (mcp-rpc manager server "notifications/initialized"
                             :notification t :allow-reinit nil))
     (let* ((listed (mcp-rpc manager server "tools/list"

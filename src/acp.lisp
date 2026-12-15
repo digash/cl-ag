@@ -149,6 +149,9 @@ over stdio or a controller socket connection."))
            (json-object "name" "usage"
                         "description" "Show detailed token and context usage for this session or all sessions."
                         "input" (json-object "hint" "optional: all"))
+           (json-object "name" "mcp"
+                        "description" "List MCP servers and their login state, or log in to one with OAuth."
+                        "input" (json-object "hint" "optional: login NAME"))
            (json-object "name" "reset"
                         "description" "Clear this session's conversation and its context in the image.")
            (json-object "name" "help"
@@ -556,7 +559,7 @@ the controller serves, SERVER's included."
   model)
 
 (defun acp-handle-slash-command (server session prompt-text)
-  "Handle built-in /mode, /model, /effort, /compact, /autocompact, /status, /reset, and /help commands.
+  "Handle built-in /mode, /model, /effort, /compact, /autocompact, /usage, /mcp, /status, /reset, and /help commands.
 Returns T when handled (after streaming the response), or NIL for ordinary prompts."
   (let ((trimmed (string-trim '(#\Space #\Tab #\Newline) prompt-text)))
     (cond
@@ -685,11 +688,47 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
                                      "content" (json-object "type" "text"
                                                             "text" "Cleared this session's conversation and its context in the image.")))
        t)
+      ((or (string= trimmed "/mcp") (uiop:string-prefix-p "/mcp " trimmed))
+       (let* ((manager (or *mcp-manager* (setf *mcp-manager* (load-mcp-config))))
+              (words (remove "" (uiop:split-string (subseq trimmed 4) :separator '(#\Space #\Tab))
+                             :test #'string=))
+              (name (second words))
+              (target (and (= 2 (length words)) (string= (first words) "login")
+                           (gethash name (mcp-servers manager)))))
+         (flet ((say (text)
+                  "Send TEXT to the session as an agent message."
+                  (acp-send-update server (session-id session)
+                                   (json-object "sessionUpdate" "agent_message_chunk"
+                                                "content" (json-object "type" "text" "text" text)))))
+           (cond
+             ((null words)
+              (say (format nil "~:[No MCP servers are configured.~;MCP servers:~%~:*~{- ~a (~a): ~a~%~}Log in with /mcp login NAME.~]"
+                           (loop for each in (sort (loop for each being the hash-values of (mcp-servers manager)
+                                                         collect each)
+                                                   #'string< :key #'mcp-server-name)
+                                 append (list (mcp-server-name each) (mcp-server-url each)
+                                              (mcp-oauth-state each))))))
+             (target
+              (handler-case
+                  (progn
+                    (mcp-oauth-login target
+                                     :on-url (lambda (url)
+                                               (say (format nil "Log in to ~a in the browser. If it does not open, visit:~%~a~%"
+                                                            name url))
+                                               (open-in-browser url)))
+                    (say (format nil "Logged in to ~a." name)))
+                (error (condition)
+                  (say (format nil "Login to ~a failed: ~a" name condition)))))
+             ((and (= 2 (length words)) (string= (first words) "login"))
+              (say (format nil "Unknown MCP server: ~a." name)))
+             (t
+              (say "Usage: /mcp, or /mcp login NAME."))))
+         t))
       ((string= trimmed "/help")
        (acp-send-update server (session-id session)
                         (json-object "sessionUpdate" "agent_message_chunk"
                                      "content" (json-object "type" "text"
-                                                            "text" "Commands: /mode [auto|bypassPermissions], /model <id>, /effort <level>, /compact [instructions], /autocompact [on|off|toggle], /skill:<name>, /usage [all], /status, /reset, /help")))
+                                                            "text" "Commands: /mode [auto|bypassPermissions], /model <id>, /effort <level>, /compact [instructions], /autocompact [on|off|toggle], /skill:<name>, /usage [all], /mcp [login NAME], /status, /reset, /help")))
        t)
       (t nil))))
 

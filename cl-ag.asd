@@ -71,6 +71,7 @@
                (:file "llm")
                (:file "hooks")
                (:file "mcp")
+               (:file "oauth")
                (:file "worker-client")
                (:file "tools")
                (:file "kernel")
