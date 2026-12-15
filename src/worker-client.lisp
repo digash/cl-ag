@@ -88,17 +88,20 @@ shares them again after the exposes."
           (format nil "~a/profiles" profiles)
           (format nil "~a/inferiors" profiles))))
 
-(defun root-exposes ()
+(defun root-exposes (&optional (root "/"))
   "Return the host paths exposed read-only so the image sees the whole file system: each entry
-of /, with a directory holding one of *GUIX-CONTAINER-PATHS* replaced by its own entries, and
-the container paths themselves left out."
+of ROOT, with a directory holding one of *GUIX-CONTAINER-PATHS* replaced by its own entries, and
+the container paths themselves left out. An entry stat refuses, such as a dangling symlink or a
+link into a directory the user cannot search, is left out too, since guix shell cannot mount it."
   (flet ((entries (dir)
-           "Return the absolute paths of DIR's entries, without container paths."
+           "Return the absolute paths of DIR's entries that stat accepts, without container paths."
            (loop for name in (fs::dir-entries dir)
                  for path = (format nil "~a/~a" (string-right-trim "/" dir) name)
-                 unless (member path *guix-container-paths* :test #'string=)
+                 unless (or (member path *guix-container-paths* :test #'string=)
+                            (handler-case (progn (posix:stat path) nil)
+                              (posix:syscall-error () t)))
                    collect path)))
-    (loop for path in (entries "/")
+    (loop for path in (entries root)
           nconc (if (some (lambda (c) (uiop:string-prefix-p (concatenate 'string path "/") c))
                           *guix-container-paths*)
                     (entries path)
