@@ -1,7 +1,7 @@
 ;;;; -*- mode: lisp -*-
 
 (asdf:defsystem #:cl-ag
-  :description "Common Lisp coding agent with isolated SBCL worker, Jaz-style hooks, supervised commands, MCP client, and native ACP server."
+  :description "Common Lisp coding agent with isolated SBCL worker, Jaz-style hooks, host exit, MCP client, and native ACP server."
   :author "Dimitry Gashinsky"
   :license "BSD-3-Clause"
   :serial t

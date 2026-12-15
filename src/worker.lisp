@@ -525,7 +525,7 @@ parsed JSON result; signals an error when refused."
                                      "error" (format nil "Unknown op: ~a" op)))))))
 
 (defun run-self-test ()
-  "Verify zero-toolchain boot, protected paths, and core helpers."
+  "Verify that the worker starts, refuses protected paths, and runs its core helpers."
   (assert (handler-case (progn (read-file "~/.ssh/id_rsa") nil)
             (protected-path-error () t)))
   (assert (equal 3 (gethash "a" (json:parse "{\"a\":3}"))))

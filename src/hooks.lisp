@@ -12,7 +12,7 @@
   "Current recursion depth of nested INVOKE calls.")
 
 (defstruct (hook-event (:conc-name hook-event-))
-  "Event dispatched around invoke, llm-query, tool-call, and command-exec spans."
+  "Event dispatched around invoke, llm-query, and tool-call spans."
   (span :invoke :type keyword)
   (stage :enter :type keyword)
   (data nil :type list)

@@ -241,7 +241,6 @@ Returns (VALUES DECODED STATUS) where STATUS is :OK, :TIMEOUT, or :CANCELLED."
   (let ((mask (worker-mask-dir client)))
     (when mask
       (ignore-errors (posix:unlink (format nil "~a/file" mask)))
-      (ignore-errors (posix:rmdir (format nil "~a/dir" mask)))
       (ignore-errors (posix:rmdir mask))
       (setf (worker-mask-dir client) nil))))
 
