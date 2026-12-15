@@ -150,7 +150,7 @@ over stdio or a controller socket connection."))
                         "description" "Show detailed token and context usage for this session or all sessions."
                         "input" (json-object "hint" "optional: all"))
            (json-object "name" "reset"
-                        "description" "Clear conversation history and reset the SBCL worker.")
+                        "description" "Clear this session's conversation and its context in the image.")
            (json-object "name" "help"
                         "description" "List available slash commands.")))
         (skill-commands
@@ -677,15 +677,13 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
        t)
       ((string= trimmed "/reset")
        (setf (session-messages session) nil
-             (session-last-input-tokens session) 0
-             (session-image-context session) nil)
-       (when *worker-client*
-         (worker-close *worker-client*))
+             (session-last-input-tokens session) 0)
+       (push-image-context session nil)
        (acp-send-usage-update server session)
        (acp-send-update server (session-id session)
                         (json-object "sessionUpdate" "agent_message_chunk"
                                      "content" (json-object "type" "text"
-                                                            "text" "Cleared conversation history and reset SBCL worker.")))
+                                                            "text" "Cleared this session's conversation and its context in the image.")))
        t)
       ((string= trimmed "/help")
        (acp-send-update server (session-id session)

@@ -184,8 +184,7 @@ signalling POLICY-DENIED otherwise, and return the MCP result."
     :description "Eval Common Lisp in the project's shared SBCL image."
     :parameters (schema-object
                  (list "code" (schema-prop "string" "CL form(s).")
-                       "timeout" (schema-prop "integer" "Timeout sec (default 60)." "minimum" 1 "maximum" 86400)
-                       "reset" (schema-prop "boolean" "Restart image first."))
+                       "timeout" (schema-prop "integer" "Timeout sec (default 60)." "minimum" 1 "maximum" 86400))
                  '("code"))
     :handler (lambda (args)
                (let ((client (ensure-worker-client (or *session-cwd* (fs:cwd)))))
@@ -193,7 +192,6 @@ signalling POLICY-DENIED otherwise, and return the MCP result."
                      (worker-eval client
                                   (gethash "code" args)
                                   :timeout (or (gethash "timeout" args) 60)
-                                  :reset (gethash "reset" args)
                                   :session *session-id*)
                    (list :ok ok :text text :images images :diff diff)))))
    (make-tool-spec

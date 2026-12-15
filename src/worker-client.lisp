@@ -513,13 +513,10 @@ evaluation and leaves the image running."
                                    timeout)
                            nil nil ""))))))))
 
-(defun worker-eval (client code &key (timeout 60) reset session)
+(defun worker-eval (client code &key (timeout 60) session)
   "Evaluate Common Lisp CODE in CLIENT's image with *SESSION-ID* bound to SESSION there.
-TIMEOUT is capped at *MAX-EVAL-TIMEOUT* seconds; RESET restarts the image first.
-Returns (VALUES TEXT OK-P IMAGES DIFF)."
+TIMEOUT is capped at *MAX-EVAL-TIMEOUT* seconds. Returns (VALUES TEXT OK-P IMAGES DIFF)."
   (setf timeout (min timeout *max-eval-timeout*))
-  (when reset
-    (worker-close client))
   (worker-run client
               (json-object "op" "eval" "code" code "timeout" timeout "session" session)
               timeout))

@@ -1651,7 +1651,14 @@ each tool round ends with the usage line."
     (assert (search "role :ROBOT" (cl-ag::malformed-context-reason
                                     '((:role :robot :content "x")))))
     (assert (search "tool-calls" (cl-ag::malformed-context-reason
-                                  '((:role :assistant :content "" :tool-calls ((:id 1)))))))))
+                                  '((:role :assistant :content "" :tool-calls ((:id 1)))))))
+    (let ((client cl-ag:*worker-client*)
+          (server (make-instance 'cl-ag::acp-server :input (make-string-input-stream "")
+                                                    :output (make-string-output-stream))))
+      (assert (cl-ag::acp-handle-slash-command server session "/reset"))
+      (assert (null (cl-ag::session-messages session)))
+      (assert (null (cl-ag-worker:context sid)))
+      (assert (eq client cl-ag:*worker-client*)))))
 
 (defun check-image-calls (root)
   "Verify that calls forwarded from the image to the controller's host exit and MCP client are
