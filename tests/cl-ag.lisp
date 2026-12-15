@@ -790,6 +790,117 @@ stray path and the callback, with STATE in place of the real state when given."
         (if old-home (sb-posix:setenv "HOME" old-home 1) (sb-posix:unsetenv "HOME"))
         (if old-key (sb-posix:setenv "JIRA_KEY" old-key 1) (sb-posix:unsetenv "JIRA_KEY"))))))
 
+(defun check-chatgpt-login (root)
+  "Verify Sign in with ChatGPT against a fake OpenAI token endpoint: the authorization URL's
+dynamic agent client, device host ID and scopes, the callback's issued client ID, the PKCE token
+exchange, the 0600 credentials entry, the bearer precedence over OPENAI_API_KEY only, refresh
+within the expiry margin, a grant without the direct scope, and /login and /logout."
+  (let* ((dir (string-right-trim "/" (namestring root)))
+         (home (format nil "~a/chatgpt-home" dir))
+         (old-home (sb-posix:getenv "HOME"))
+         (old-openai (sb-posix:getenv "OPENAI_API_KEY"))
+         (old-gateway (sb-posix:getenv "CL_AG_GATEWAY_KEY"))
+         (challenge nil)
+         (host-id nil)
+         (token-requests nil)
+         (grant-scope "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"))
+    (labels ((reply (object &optional (status 200))
+               "Return OBJECT as a JSON response with STATUS."
+               (values (json:stringify object) status nil))
+             (fake (url &key headers body &allow-other-keys)
+               "Serve the fake OpenAI token endpoint."
+               (assert (string= url "https://auth.openai.com/api/accounts/oauth/token"))
+               (assert (search "x-www-form-urlencoded"
+                               (cdr (assoc "Content-Type" headers :test #'string-equal))))
+               (let* ((form (quri:url-decode-params body))
+                      (field (lambda (name) (cdr (assoc name form :test #'string=)))))
+                 (push form token-requests)
+                 (assert (equal "https://api.openai.com/v1" (funcall field "resource")))
+                 (assert (equal "issued-1" (funcall field "client_id")))
+                 (if (equal (funcall field "grant_type") "authorization_code")
+                     (progn
+                       (assert (equal "code-1" (funcall field "code")))
+                       (assert (equal challenge (base64url-sha256 (funcall field "code_verifier"))))
+                       (assert (equal "http://127.0.0.1:1455/auth/callback" (funcall field "redirect_uri")))
+                       (reply (cl-ag:json-object "access_token" "access-1" "refresh_token" "refresh-1"
+                                                 "id_token" "id-1" "scope" grant-scope "expires_in" 3600)))
+                     (progn
+                       (assert (equal "refresh-1" (funcall field "refresh_token")))
+                       (reply (cl-ag:json-object "access_token" "access-2" "refresh_token" "refresh-2"
+                                                 "scope" grant-scope "expires_in" 3600))))))
+             (browse (url)
+               "Act as the browser for authorization URL URL: check its parameters, then request the
+callback with the issued client ID."
+               (let* ((params (quri:uri-query-params (quri:uri url)))
+                      (param (lambda (name) (cdr (assoc name params :test #'string=)))))
+                 (assert (uiop:string-prefix-p "https://auth.openai.com/api/accounts/authorize?" url))
+                 (assert (equal "dynamic_agent_client" (funcall param "client_id")))
+                 (assert (equal "cl-ag" (funcall param "agent_name_hint")))
+                 (assert (cl-ppcre:scan "^urn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+                                        (funcall param "ext_agent_host_id")))
+                 (assert (equal "code" (funcall param "response_type")))
+                 (assert (equal "http://127.0.0.1:1455/auth/callback" (funcall param "redirect_uri")))
+                 (assert (equal "https://api.openai.com/v1" (funcall param "resource")))
+                 (assert (equal grant-scope (funcall param "scope")))
+                 (assert (equal "S256" (funcall param "code_challenge_method")))
+                 (assert (<= 43 (length (funcall param "nonce"))))
+                 (setf challenge (funcall param "code_challenge")
+                       host-id (funcall param "ext_agent_host_id"))
+                 (bt:make-thread
+                  (lambda ()
+                    (browser-get (format nil "http://127.0.0.1:1455/auth/callback?code=code-1&state=~a&client_id=issued-1"
+                                         (quri:url-encode (funcall param "state")))))))))
+      (sb-posix:setenv "HOME" home 1)
+      (sb-posix:setenv "OPENAI_API_KEY" "openai-key" 1)
+      (sb-posix:setenv "CL_AG_GATEWAY_KEY" "gateway-key" 1)
+      (unwind-protect
+           (let ((cl-ag:*http-request-fn* #'fake)
+                 (credentials (format nil "~a/.config/cl-ag/.credentials.json" home)))
+             (flet ((entry ()
+                      "Return the stored openaiChatGPT entry."
+                      (cl-ag::json-get (json:parse (uiop:read-file-string credentials)) "openaiChatGPT")))
+               (assert (equal "openai-key" (cl-ag::openai-bearer-token "OPENAI_API_KEY")))
+               (let ((thread nil))
+                 (assert (eq t (cl-ag::chatgpt-login :on-url (lambda (url) (setf thread (browse url))))))
+                 (bt:join-thread thread))
+               (assert (= #o600 (logand #o777 (sb-posix:stat-mode (sb-posix:stat credentials)))))
+               (assert (equal host-id (format nil "urn:uuid:~a" (cl-ag::device-id))))
+               (let ((entry (entry)))
+                 (assert (equal '("accessToken" "clientId" "expiresAt" "refreshToken" "scope")
+                                (sort (loop for k being the hash-keys of entry collect k) #'string<)))
+                 (assert (equal "issued-1" (gethash "clientId" entry)))
+                 (assert (equal "refresh-1" (gethash "refreshToken" entry))))
+               (assert (equal "access-1" (cl-ag::openai-bearer-token "OPENAI_API_KEY")))
+               (assert (equal "gateway-key" (cl-ag::openai-bearer-token "CL_AG_GATEWAY_KEY")))
+               (let ((entry (entry)))
+                 (setf (gethash "expiresAt" entry) (+ (cl-ag::unix-millis) 60000))
+                 (cl-ag::store-chatgpt-credential entry))
+               (assert (equal "access-2" (cl-ag::openai-bearer-token "OPENAI_API_KEY")))
+               (assert (equal "refresh_token" (cdr (assoc "grant_type" (first token-requests) :test #'string=))))
+               (assert (equal "refresh-2" (gethash "refreshToken" (entry))))
+               (let ((err (handler-case (cl-ag::chatgpt-entry (cl-ag:json-object "access_token" "a" "refresh_token" "r"
+                                                                                 "scope" "openid" "expires_in" 60)
+                                                              "issued-1")
+                            (cl-ag:cl-ag-error (condition) (princ-to-string condition)))))
+                 (assert (search "does not include chatgpt.tokens.use.direct" err)))
+               (let* ((out (make-string-output-stream))
+                      (server (make-instance 'cl-ag::acp-server :input (make-string-input-stream "")
+                                                                :output out))
+                      (session (cl-ag:make-session :cwd dir :model "gpt-6.2-sol")))
+                 (flet ((command (text)
+                          "Run slash command TEXT and return the agent message text it sent."
+                          (assert (cl-ag::acp-handle-slash-command server session text))
+                          (format nil "~{~a~}"
+                                  (loop for frame in (parse-acp-frames (get-output-stream-string out))
+                                        collect (or (cl-ag::json-get frame "params" "update" "content" "text") "")))))
+                   (assert (search "Usage: /login openai" (command "/login anthropic")))
+                   (assert (search "Removed the ChatGPT sign-in" (command "/logout openai")))
+                   (assert (null (entry)))
+                   (assert (equal "openai-key" (cl-ag::openai-bearer-token "OPENAI_API_KEY")))))))
+        (if old-home (sb-posix:setenv "HOME" old-home 1) (sb-posix:unsetenv "HOME"))
+        (if old-openai (sb-posix:setenv "OPENAI_API_KEY" old-openai 1) (sb-posix:unsetenv "OPENAI_API_KEY"))
+        (if old-gateway (sb-posix:setenv "CL_AG_GATEWAY_KEY" old-gateway 1) (sb-posix:unsetenv "CL_AG_GATEWAY_KEY"))))))
+
 (defun parse-acp-frames (output-string)
   "Parse newline-delimited JSON frames from OUTPUT-STRING into a list of hash tables."
   (mapcar #'json:parse
@@ -2115,6 +2226,7 @@ one is announced to the other, and the image outlives every client."
            (check-mcp-client root)
            (check-mcp-server-token root)
            (check-mcp-oauth root)
+           (check-chatgpt-login root)
            (check-acp-server root)
            (check-acp-extended-features root)
            (check-acp-and-session-stability root)

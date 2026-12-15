@@ -216,10 +216,10 @@ is malformed or does not arrive in time."
         (and target (uri:uri target)))
     (error () nil)))
 
-(defun await-oauth-callback (listener state timeout)
-  "Serve the browser on socket LISTENER until it requests /callback, or TIMEOUT seconds pass, and
-return the authorization code. Other paths get 404; a wrong state, an error response or the
-timeout signal CL-AG-ERROR."
+(defun await-oauth-callback (listener state timeout &key (path "/callback"))
+  "Serve the browser on socket LISTENER until it requests PATH, or TIMEOUT seconds pass, and
+return the authorization code and the callback's query parameters. Other paths get 404; a wrong
+state, an error response or the timeout signal CL-AG-ERROR."
   (let ((deadline (+ (get-universal-time) timeout)))
     (loop
       (let ((remaining (- deadline (get-universal-time))))
@@ -245,7 +245,7 @@ timeout signal CL-AG-ERROR."
                                              "Authentication failed. You can close this tab.")
                         (error 'cl-ag-error :format-control control :format-arguments arguments)))
                  (cond ((null uri))
-                       ((not (equal (uri:uri-path uri) "/callback"))
+                       ((not (equal (uri:uri-path uri) path))
                         (oauth-callback-page stream "404 Not Found" "Not found."))
                        ((not (equal (param "state") state))
                         (fail "The callback's state does not match the login's."))
@@ -257,7 +257,7 @@ timeout signal CL-AG-ERROR."
                        (t
                         (oauth-callback-page stream "200 OK"
                                              "Authentication complete. You can close this tab.")
-                        (return (param "code"))))))
+                        (return (values (param "code") params))))))
           (close stream :abort t))))))
 
 (defun open-in-browser (url)
@@ -328,3 +328,162 @@ exchanges the code with its PKCE verifier."
                        (mcp-server-initialized-p server) nil)
                  t))))
       (sb-bsd-sockets:socket-close listener))))
+
+(defparameter *chatgpt-authorize-url* "https://auth.openai.com/api/accounts/authorize"
+  "Authorization endpoint of OpenAI's Sign in with ChatGPT for agents.")
+
+(defparameter *chatgpt-token-url* "https://auth.openai.com/api/accounts/oauth/token"
+  "Token endpoint of OpenAI's Sign in with ChatGPT for agents.")
+
+(defparameter *chatgpt-resource* "https://api.openai.com/v1"
+  "API the ChatGPT access token is issued for.")
+
+(defparameter *chatgpt-callback-port* 1455
+  "Port of the 127.0.0.1 callback OpenAI redirects the browser to.")
+
+(defparameter *chatgpt-redirect-uri* "http://127.0.0.1:1455/auth/callback"
+  "Redirect URI of the ChatGPT login.")
+
+(defparameter *chatgpt-direct-scope* "chatgpt.tokens.use.direct"
+  "Scope that lets the access token call the OpenAI API on the ChatGPT plan.")
+
+(defparameter *chatgpt-scope*
+  "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+  "Scopes the ChatGPT login requests.")
+
+(defparameter *chatgpt-expiry-margin-ms* (* 3 60 1000)
+  "Milliseconds before expiresAt at which the ChatGPT access token is refreshed, so no request
+starts with a token about to expire.")
+
+(defun chatgpt-credential ()
+  "Return the stored openaiChatGPT entry, or NIL."
+  (json-get (read-credentials) "openaiChatGPT"))
+
+(defun store-chatgpt-credential (entry)
+  "Store ENTRY as the openaiChatGPT entry, or remove it when ENTRY is NIL."
+  (bt:with-recursive-lock-held (*mcp-credentials-lock*)
+    (let ((data (read-credentials)))
+      (if entry
+          (setf (gethash "openaiChatGPT" data) entry)
+          (remhash "openaiChatGPT" data))
+      (write-credentials data))))
+
+(defun uuid-v4 ()
+  "Return a random version 4 UUID string."
+  (let ((octets (crypto:random-data 16)))
+    (setf (aref octets 6) (logior #x40 (logand (aref octets 6) #x0f))
+          (aref octets 8) (logior #x80 (logand (aref octets 8) #x3f)))
+    (format nil "~{~(~2,'0x~)~}-~{~(~2,'0x~)~}-~{~(~2,'0x~)~}-~{~(~2,'0x~)~}-~{~(~2,'0x~)~}"
+            (coerce (subseq octets 0 4) 'list) (coerce (subseq octets 4 6) 'list)
+            (coerce (subseq octets 6 8) 'list) (coerce (subseq octets 8 10) 'list)
+            (coerce (subseq octets 10 16) 'list))))
+
+(defun device-id ()
+  "Return this installation's UUID from the credentials file, creating it on first use."
+  (bt:with-recursive-lock-held (*mcp-credentials-lock*)
+    (let ((data (read-credentials)))
+      (unless (gethash "deviceId" data)
+        (setf (gethash "deviceId" data) (uuid-v4))
+        (write-credentials data))
+      (gethash "deviceId" data))))
+
+(defun chatgpt-entry (tokens client-id)
+  "Return the openaiChatGPT entry for token response TOKENS and the issued CLIENT-ID, signalling
+CL-AG-ERROR when TOKENS lacks a refresh token, a scope with *chatgpt-direct-scope* or expires_in."
+  (let ((scope (gethash "scope" tokens)))
+    (unless (stringp (gethash "refresh_token" tokens))
+      (error 'cl-ag-error :format-control "The ChatGPT token response has no refresh token."))
+    (unless (and (stringp scope)
+                 (member *chatgpt-direct-scope* (uiop:split-string scope) :test #'string=))
+      (error 'cl-ag-error :format-control "The ChatGPT grant does not include ~a."
+                          :format-arguments (list *chatgpt-direct-scope*)))
+    (unless (realp (gethash "expires_in" tokens))
+      (error 'cl-ag-error :format-control "The ChatGPT token response has no expires_in."))
+    (update-credential-tokens (json-object "clientId" client-id "scope" scope) tokens)))
+
+(defun chatgpt-login (&key (on-url #'open-in-browser) (timeout *mcp-oauth-login-timeout*))
+  "Sign in with ChatGPT and store the credential; return T.
+Registers a client for cl-ag through OpenAI's dynamic agent client, calls ON-URL with the
+authorization URL, waits up to TIMEOUT seconds for the browser's callback on
+*chatgpt-redirect-uri* and exchanges the code, with its PKCE verifier, for the client the
+callback names."
+  (let ((listener (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
+    (unwind-protect
+         (let ((verifier (base64url (crypto:random-data 32)))
+               (state (base64url (crypto:random-data 32)))
+               (authorize (uri:uri *chatgpt-authorize-url*)))
+           (handler-case (sb-bsd-sockets:socket-bind listener #(127 0 0 1) *chatgpt-callback-port*)
+             (sb-bsd-sockets:address-in-use-error ()
+               (error 'cl-ag-error :format-control "Port ~d is in use, probably by an unfinished login in another session or by the Codex CLI. Cancel that login and try again."
+                                   :format-arguments (list *chatgpt-callback-port*))))
+           (sb-bsd-sockets:socket-listen listener 8)
+           (setf (uri:uri-query-params authorize)
+                 `(("client_id" . "dynamic_agent_client")
+                   ("agent_name_hint" . "cl-ag")
+                   ("ext_agent_host_id" . ,(format nil "urn:uuid:~a" (device-id)))
+                   ("response_type" . "code")
+                   ("redirect_uri" . ,*chatgpt-redirect-uri*)
+                   ("resource" . ,*chatgpt-resource*)
+                   ("scope" . ,*chatgpt-scope*)
+                   ("state" . ,state)
+                   ("code_challenge" . ,(pkce-challenge verifier))
+                   ("code_challenge_method" . "S256")
+                   ("nonce" . ,(base64url (crypto:random-data 32)))))
+           (funcall on-url (uri:render-uri authorize))
+           (multiple-value-bind (code params)
+               (await-oauth-callback listener state timeout :path "/auth/callback")
+             (let ((client-id (or (cdr (assoc "client_id" params :test #'string=))
+                                  (error 'cl-ag-error :format-control "The ChatGPT callback has no issued client ID."))))
+               (multiple-value-bind (tokens status)
+                   (oauth-token-request *chatgpt-token-url*
+                                        `(("grant_type" . "authorization_code")
+                                          ("client_id" . ,client-id)
+                                          ("code" . ,code)
+                                          ("code_verifier" . ,verifier)
+                                          ("redirect_uri" . ,*chatgpt-redirect-uri*)
+                                          ("resource" . ,*chatgpt-resource*)))
+                 (unless tokens
+                   (error 'cl-ag-error :format-control "ChatGPT token exchange failed: HTTP ~a."
+                                       :format-arguments (list status)))
+                 (unless (stringp (gethash "id_token" tokens))
+                   (error 'cl-ag-error :format-control "The ChatGPT token response has no ID token."))
+                 (store-chatgpt-credential (chatgpt-entry tokens client-id))
+                 t))))
+      (sb-bsd-sockets:socket-close listener))))
+
+(defun refresh-chatgpt-credential ()
+  "Refresh the ChatGPT access token and return it, or NIL when no refresh token is stored or the
+refresh fails; a refresh the token endpoint refuses removes the entry, so the user must sign in again."
+  (bt:with-recursive-lock-held (*mcp-credentials-lock*)
+    (let ((entry (chatgpt-credential)))
+      (when entry
+        (multiple-value-bind (tokens status)
+            (oauth-token-request *chatgpt-token-url*
+                                 `(("grant_type" . "refresh_token")
+                                   ("client_id" . ,(gethash "clientId" entry))
+                                   ("refresh_token" . ,(gethash "refreshToken" entry))
+                                   ("resource" . ,*chatgpt-resource*)))
+          (cond (tokens
+                 (let ((new (chatgpt-entry tokens (gethash "clientId" entry))))
+                   (store-chatgpt-credential new)
+                   (gethash "accessToken" new)))
+                (t
+                 (when (and (integerp status) (<= 400 status 499))
+                   (store-chatgpt-credential nil))
+                 nil)))))))
+
+(defun chatgpt-access-token ()
+  "Return the stored ChatGPT access token, refreshed first when it expires within
+*chatgpt-expiry-margin-ms*, or NIL when none is usable."
+  (bt:with-recursive-lock-held (*mcp-credentials-lock*)
+    (let ((entry (chatgpt-credential)))
+      (cond ((null entry) nil)
+            ((> (gethash "expiresAt" entry) (+ (unix-millis) *chatgpt-expiry-margin-ms*))
+             (gethash "accessToken" entry))
+            (t (refresh-chatgpt-credential))))))
+
+(defun openai-bearer-token (variable)
+  "Return the token requests authenticated by VARIABLE send: the Sign in with ChatGPT access token
+when VARIABLE is OPENAI_API_KEY and one is stored, else VARIABLE's API key."
+  (or (and (string= variable "OPENAI_API_KEY") (chatgpt-access-token))
+      (required-api-key variable)))

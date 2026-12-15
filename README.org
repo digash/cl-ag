@@ -50,7 +50,8 @@ cl-ag --acp
 
 New sessions default to =gpt-6.2-sol=. Use =/model= followed by an ID to
 switch providers, =/usage= for the session and =/usage all= for saved
-sessions, and =/mcp= for the MCP servers' logins. The next request includes the session's prior messages.
+sessions, =/mcp= for the MCP servers' logins, and =/login openai= to use a
+ChatGPT plan instead of =OPENAI_API_KEY=. The next request includes the session's prior messages.
 Set =CL_AG_MODELS_FILE= or create =~/.config/cl-ag/models.json= for a
 custom catalog. Each entry in =providers.openai.models= or
 =providers.anthropic.models= has an =id= and optional =name=, =reasoning=,
@@ -150,6 +151,34 @@ name, a bar and the first 16 hex digits of the SHA-256 of its URL:
 
 =expiresAt= is in milliseconds since the Unix epoch, present when the token
 endpoint gives =expires_in=; =refreshToken= is present when one is issued.
+
+** Sign in with ChatGPT
+
+=/login openai= uses the OpenAI models on a ChatGPT plan (Go, Plus, Pro or
+Business) instead of an API key, through OpenAI's Sign in with ChatGPT for
+agents, as Pi does:
+
+1. cl-ag listens on =127.0.0.1:1455= and opens
+   =https://auth.openai.com/api/accounts/authorize= with the client
+   =dynamic_agent_client=, =agent_name_hint= =cl-ag=, this installation's
+   UUID as =ext_agent_host_id= (=urn:uuid:...=, created once and kept as
+   =deviceId= in the credentials file), the redirect URI
+   =http://127.0.0.1:1455/auth/callback=, =https://api.openai.com/v1= as
+   =resource=, the scopes =openid profile email offline_access
+   resource.invoke chatgpt.tokens.use.direct=, a PKCE S256 challenge, a
+   state and a nonce.
+2. Each login registers a new client; the callback returns its =client_id=
+   with the code, and cl-ag exchanges both at
+   =https://auth.openai.com/api/accounts/oauth/token=. The grant must
+   include =chatgpt.tokens.use.direct=.
+3. The access token, stored as =openaiChatGPT= in the credentials file, is
+   sent instead of =OPENAI_API_KEY= on every OpenAI request; cl-ag refreshes
+   it three minutes before it expires, and a refresh the token endpoint
+   refuses removes the login. Gateway requests keep their own key.
+
+=/logout openai= removes the login, so OpenAI requests use =OPENAI_API_KEY=
+again; it does not revoke access at OpenAI. Port 1455 is also the Codex CLI's
+login port, so a login fails while another is pending there.
 
 cl-mcp runs as a standalone service. Start its HTTP server with a token
 taken from the variable, from its own SBCL:
