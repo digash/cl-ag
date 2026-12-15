@@ -427,6 +427,9 @@ the gateway host, and the token variable is scrubbed from child environments."
                   (lambda (url &key headers body &allow-other-keys)
                     (let* ((req (json:parse body))
                            (id (gethash "id" req)))
+                      (assert (equal '("application/json, text/event-stream")
+                                     (loop for (name . value) in headers
+                                           when (string-equal name "Accept") collect value)))
                       (push (cons url (cdr (assoc "Authorization" headers :test #'string-equal)))
                             sent)
                       (if id
