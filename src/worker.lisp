@@ -38,6 +38,9 @@
 (defvar *next-call-id* 0
   "Last id given to a call to the controller.")
 
+(defvar *slynk-channel-close-lock* (bt:make-recursive-lock "cl-ag-slynk-channel-close")
+  "Serializes closing Slynk channels; see the CLOSE-CHANNEL method.")
+
 (defvar *repl-package* nil
   "Persistent *PACKAGE* carried across REPL evaluations.")
 
@@ -495,6 +498,11 @@ parsed JSON result; signals an error when refused."
                                      "package" (package-name (or *repl-package* (find-package '#:cl-ag-user)))
                                      "cwd" (cwd)
                                      "dynamicUsageBytes" (sb-kernel:dynamic-usage))))
+      ((string= op "dump")
+       (unwind-protect
+            (send-frame (make-json-object "type" "dump" "id" id
+                                          "error" (save-image (gethash "path" req))))
+         (sb-ext:exit :code 1 :abort t)))
       ((string= op "quit")
        (send-frame (make-json-object "type" "bye" "id" id))
        (sb-ext:exit :code 0 :abort t))
@@ -520,9 +528,56 @@ parsed JSON result; signals an error when refused."
       (format out "~d~%" port))
     port))
 
+(defmethod slynk::close-channel :around ((channel slynk::channel) &key force)
+  "Close CHANNEL only while it is open. Slynk 1.0.43 closes an mrepl channel twice on a graceful
+Sly disconnect, from the channel's thread after :teardown and from its sentinel with FORCE, and
+the second close signals an error in the sentinel, where Slynk's debugger hook fails and SBCL
+halts."
+  (declare (ignore force))
+  (bt:with-recursive-lock-held (*slynk-channel-close-lock*)
+    (when (slynk::find-channel (slynk::channel-id channel))
+      (call-next-method))))
+
+(defun stop-other-threads ()
+  "Terminate and join every thread but the current one: Slynk's, the evaluations' and any they
+started."
+  (let ((threads (remove sb-thread:*current-thread* (sb-thread:list-all-threads))))
+    (mapc #'sb-thread:terminate-thread threads)
+    (dolist (thread threads)
+      (sb-thread:join-thread thread :default nil))))
+
+(defun reset-slynk ()
+  "Close the sockets of Slynk's servers and connections, whose threads are stopped, and forget
+them and its sentinel, so START-SLYNK starts Slynk afresh."
+  (dolist (connection slynk::*connections*)
+    (close (slynk::connection-socket-io connection) :abort t))
+  (dolist (server slynk::*servers*)
+    (slynk-backend:close-socket (first server)))
+  (setf slynk::*connections* nil
+        slynk::*servers* nil)
+  (slynk-backend:register-thread 'slynk::sentinel nil))
+
+(defun save-image (path)
+  "Stop Slynk and the evaluation threads, disconnecting Sly, and save the image as the executable
+PATH, which ends the process; started, it runs MAIN with the state kept. Returns the reason when
+the image could not be saved; SBCL leaves it unfit to continue then."
+  (stop-other-threads)
+  (reset-slynk)
+  (handler-case
+      (sb-ext:save-lisp-and-die path :executable t :toplevel #'main :save-runtime-options t)
+    (error (condition)
+      (princ-to-string condition))))
+
+(defun dump-image ()
+  "Ask the controller to dump the image to the project's state directory once no request is
+running, and return T at once. The dump stops Slynk, disconnecting Sly, and the evaluation
+threads; the image then restarts from the dump with its state, Slynk on a new port."
+  (values (call-controller "dump")))
+
 (defun main ()
-  "Entrypoint for cl-ag --worker: --self-test, --stdio, optional --cwd DIR, optional --state-dir
-DIR (starts Slynk and writes its port there), or default FD 3/4 server."
+  "Entrypoint for cl-ag --worker and for an image saved by SAVE-IMAGE, whose REPL state it keeps:
+--self-test, --stdio, optional --cwd DIR, optional --state-dir DIR (starts Slynk and writes its
+port there), or default FD 3/4 server."
   (let* ((args (rest sb-ext:*posix-argv*))
          (stdio-p (member "--stdio" args :test #'string=))
          (self-test-p (member "--self-test" args :test #'string=))
@@ -537,7 +592,7 @@ DIR (starts Slynk and writes its port there), or default FD 3/4 server."
     (asdf:clear-output-translations)
     (when (and start-cwd (plusp (length start-cwd)))
       (ignore-errors (cd start-cwd)))
-    (setf *repl-package* (find-package '#:cl-ag-user)
+    (setf *repl-package* (or *repl-package* (find-package '#:cl-ag-user))
           *response-stream* (if stdio-p
                                 *standard-output*
                                 (sb-sys:make-fd-stream 4 :output t :buffering :line
