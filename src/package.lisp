@@ -15,8 +15,6 @@
            #:load-policy
            #:check-path
            #:protected-path-p
-           #:loopback-host-p
-           #:internal-host-p
            #:resolve-path
            #:realpath-resolve
            #:cwd

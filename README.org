@@ -86,7 +86,7 @@ uses it for every session and for calls forwarded from the image.
 The MCP configuration is the file named by =CL_AG_MCP_PATH=, or else
 =~/.config/cl-ag/mcp.json=. Each server has a =url=, an optional
 =description= and an optional =tokenVariable=. The client speaks
-Streamable HTTP only, and plain HTTP only to a loopback host. A server with
+Streamable HTTP only, and calls any configured server. A server with
 a =tokenVariable= is sent the value of that environment variable as its
 bearer token, and no other server is sent it. The variable is removed from
 the image's environment and from host programs', so only the controller

@@ -451,7 +451,8 @@ the gateway host, and the token variable is scrubbed from child environments."
       (if old-auth (sb-posix:setenv "CL_MCP_AUTH" old-auth 1) (sb-posix:unsetenv "CL_MCP_AUTH")))))
 
 (defun check-mcp-client (root)
-  "Verify Streamable HTTP MCP initialization, session header tracking, search, call, and host guard."
+  "Verify Streamable HTTP MCP initialization, session header tracking, search and call on any
+configured server, and gateway-key pinning."
   (let ((cfg-path (namestring (merge-pathnames "mcp.json" root))))
     (write-text cfg-path
                 (json:stringify
@@ -461,9 +462,9 @@ the gateway host, and the token variable is scrubbed from child environments."
                    "jira" (cl-ag:json-object
                            "url" "https://mcp.example.test/mcp"
                            "description" "Example issue tracker")
-                   "bad" (cl-ag:json-object
-                          "url" "https://evil.example.com/mcp"
-                          "description" "Unapproved external")))))
+                   "external" (cl-ag:json-object
+                               "url" "http://mcp.example.com/mcp"
+                               "description" "Any configured server")))))
     (let ((mgr (cl-ag:load-mcp-config cfg-path))
           (seen-sid nil)
           (old-key (sb-posix:getenv "CL_AG_GATEWAY_KEY")))
@@ -508,8 +509,7 @@ the gateway host, and the token variable is scrubbed from child environments."
         (let ((res (cl-ag:mcp-call-tool mgr "jira" "jira_search" (cl-ag:json-object "jql" "project=DEMO"))))
           (assert (string= "mcp-sess-99" seen-sid))
           (assert (equal '("DEMO-1") (coerce (gethash "issues" res) 'list))))
-        (assert (handler-case (progn (cl-ag:mcp-search-tools mgr "" :server-name "bad") nil)
-                  (cl-ag:policy-denied () t)))
+        (assert (= 1 (length (cl-ag:mcp-search-tools mgr "" :server-name "external"))))
         (assert (null (cl-ag::mcp-bearer-token "https://mcp.example.test/mcp")))
         (assert (null (cl-ag::mcp-bearer-token "http://localhost:8080/mcp")))
         (assert (equal "gateway-secret" (cl-ag::mcp-bearer-token "https://GATEWAY.example.test/mcp")))
@@ -1300,12 +1300,8 @@ atomic steering drain, safe LLM stream retries, non-looping compaction, and vali
         (sb-posix:unsetenv "OPENAI_API_KEY")))))
 
 (defun check-security-hardening (root)
-  "Verify realpath/protected-dir checks, IPv4/HTTPS internal-host checks, pattern env scrubbing,
-cwd/symlink rm checks, symlink/hardlink preservation, and read-file UTF-8/newline handling."
-  (assert (cl-ag-fs:internal-host-p "127.0.0.1"))
-  (assert (cl-ag-fs:internal-host-p "127.42.0.9"))
-  (assert (not (cl-ag-fs:internal-host-p "127.evil.com")))
-  (assert (not (cl-ag-fs:internal-host-p "127.0.0.999")))
+  "Verify realpath/protected-dir checks, pattern env scrubbing, cwd/symlink rm checks,
+symlink/hardlink preservation, and read-file UTF-8/newline handling."
   (assert (cl-ag-fs:protected-path-p "/proc/self/environ"))
   (assert (cl-ag-fs:protected-path-p "~/.ssh"))
   (let* ((dir (string-right-trim "/" (namestring root)))
@@ -1370,24 +1366,7 @@ cwd/symlink rm checks, symlink/hardlink preservation, and read-file UTF-8/newlin
              (assert (not (some (lambda (e) (uiop:string-prefix-p "GITHUB_TOKEN=" e)) env)))))
       (if old-jira (sb-posix:setenv "JIRA_API_TOKEN" old-jira 1) (sb-posix:unsetenv "JIRA_API_TOKEN"))
       (if old-aws (sb-posix:setenv "AWS_SECRET_ACCESS_KEY" old-aws 1) (sb-posix:unsetenv "AWS_SECRET_ACCESS_KEY"))
-      (if old-gh (sb-posix:setenv "GITHUB_TOKEN" old-gh 1) (sb-posix:unsetenv "GITHUB_TOKEN"))))
-  (let* ((cfg-path (namestring (merge-pathnames "mcp-http.json" root))))
-    (write-text cfg-path
-                (json:stringify
-                 (cl-ag:json-object
-                  "mcpServers"
-                  (cl-ag:json-object
-                   "plaintext" (cl-ag:json-object
-                                "url" "http://mcp.example.test/mcp"
-                                "description" "Plaintext internal")
-                   "spoofed" (cl-ag:json-object
-                              "url" "https://127.evil.com/mcp"
-                              "description" "Spoofed loopback")))))
-    (let ((mgr (cl-ag:load-mcp-config cfg-path)))
-      (assert (handler-case (progn (cl-ag:mcp-search-tools mgr "" :server-name "plaintext") nil)
-                (cl-ag:policy-denied () t)))
-      (assert (handler-case (progn (cl-ag:mcp-search-tools mgr "" :server-name "spoofed") nil)
-                (cl-ag:policy-denied () t))))))
+      (if old-gh (sb-posix:setenv "GITHUB_TOKEN" old-gh 1) (sb-posix:unsetenv "GITHUB_TOKEN")))))
 
 (defun check-worker-command-and-mcp-hardening (root)
   "Verify bounded worker/command drains, MCP 404 re-init,
@@ -1835,8 +1814,7 @@ other, and the image outlives both clients."
          (check-personal-providers)
          (cl-ag:run-self-test)
          (cl-ag-fs:load-policy)
-         (setf cl-ag-fs::*internal-host-scanner* (cl-ppcre:create-scanner "[.]example[.]test$")
-               cl-ag:*worker-client* (make-instance 'cl-ag:worker-client
+         (setf cl-ag:*worker-client* (make-instance 'cl-ag:worker-client
                                                     :request-fn #'in-process-image-reply))
          (with-scratch-directory (root)
            (check-fixed-denies)
