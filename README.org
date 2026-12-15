@@ -295,14 +295,15 @@ and sees the whole store read-only, and Guix works inside it. Without
   read-only. Also writable is what =--nesting= shares: =~/.cache/guix= and
   the user's profile and inferior GC-root directories under
   =/var/guix/profiles/per-user/=, shared again after the read-only exposes.
-- Read-only: the home directory; =/var/guix/profiles=; =/usr=, =/lib= and
+- Read-only: the home directory; =/var=, whole, so its links such as
+  =/var/run= keep pointing into the container; =/usr=, =/lib= and
   =/lib64= for the distribution's programs and libraries; =/etc/ssl= and
   =/etc/pki= for CA certificates; and every directory named by a path
   variable (a name ending in =PATH= or =DIRS=, or =GUIX_PROFILE=). An entry
   =stat= refuses, one in the store (which =--nesting= mounts), one holding
   a path the container supplies itself (=/proc=, =/sys=, =/dev=, =/tmp=,
   =/bin/sh=, =/etc/passwd=, =/etc/group=) or one under another mount is
-  left out. The rest of the host, such as the rest of =/etc=, =/var=,
+  left out. The rest of the host, such as the rest of =/etc=,
   =/boot= and =/run/user=, is not visible.
 - =.git/hooks= and =.git/config= are mounted read-only. The =.env= files
   present when the image starts are masked with an empty file.

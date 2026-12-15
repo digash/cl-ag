@@ -88,9 +88,10 @@ shares them again after the exposes."
           (format nil "~a/profiles" profiles)
           (format nil "~a/inferiors" profiles))))
 
-(defparameter *read-only-exposes* '("/var/guix/profiles" "/usr" "/lib" "/lib64" "/etc/ssl" "/etc/pki")
+(defparameter *read-only-exposes* '("/var" "/usr" "/lib" "/lib64" "/etc/ssl" "/etc/pki")
   "Host paths exposed read-only to the image besides the home directory and the path variables'
-directories: Guix profiles, the distribution's programs and libraries, and CA certificates.")
+directories: /var with the Guix profiles and state, the distribution's programs and libraries,
+and CA certificates.")
 
 (defparameter *path-variable-scanner* (re:create-scanner "(?:PATH|DIRS)$|^GUIX_PROFILE$")
   "Pattern matching the names of environment variables whose entries are exposed to the image.")
