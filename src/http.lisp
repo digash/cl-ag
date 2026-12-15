@@ -98,12 +98,16 @@ returning (VALUES BODY-OR-STREAM STATUS RESPONSE-HEADERS).")
       (error 'cl-ag-error :format-control "~a is not set." :format-arguments (list variable))))
 
 (defun http-post-json (url payload &key headers bearer-token want-stream (read-timeout 120))
-  "POST JSON-encoded PAYLOAD to URL and return (VALUES BODY-OR-STREAM STATUS HEADERS)."
+  "POST JSON-encoded PAYLOAD to URL and return (VALUES BODY-OR-STREAM STATUS HEADERS).
+A header in HEADERS replaces the default of the same name."
   (let* ((body (if (stringp payload) payload (json:stringify payload)))
-         (full-headers (append (list (cons "Content-Type" "application/json")
-                                     (cons "Accept" (if want-stream
-                                                        "text/event-stream, application/json"
-                                                        "application/json")))
+         (defaults (list (cons "Content-Type" "application/json")
+                         (cons "Accept" (if want-stream
+                                            "text/event-stream, application/json"
+                                            "application/json"))))
+         (full-headers (append (remove-if (lambda (default)
+                                            (assoc (car default) headers :test #'string-equal))
+                                          defaults)
                                (when bearer-token
                                  (list (cons "Authorization"
                                              (format nil "Bearer ~a" bearer-token))))
