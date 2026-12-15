@@ -3,11 +3,8 @@
 (in-package #:cl-ag)
 
 (defvar *command-executor-fn* nil
-  "Optional test hook (LAMBDA (ARGV &KEY CWD ENV TIMEOUT ON-OUTPUT)) returning
+  "Optional test hook (LAMBDA (ARGV &KEY CWD ENV TIMEOUT)) returning
 (VALUES OUTPUT EXIT-CODE TIMED-OUT-P CANCELLED-P).")
-
-(defvar *command-output-fn* nil
-  "Optional dynamic callback (LAMBDA (CHUNK)) receiving live command output chunks.")
 
 (defvar *cancel-flag* nil
   "Optional cons cell (NIL) whose CAR is set to T when the active turn is cancelled.")
@@ -47,17 +44,13 @@ servers' token variables, removed."
           do (write-char ch buf))
     (get-output-stream-string buf)))
 
-(defun run-process-supervised (argv &key cwd (timeout 120) (on-output *command-output-fn*))
-  "Execute ARGV directly without a shell in CWD with scrubbed env, TIMEOUT, cancel, and live streaming.
+(defun run-process-supervised (argv &key cwd (timeout 120))
+  "Execute ARGV directly without a shell in CWD with scrubbed env, TIMEOUT and cancellation.
 Returns (VALUES OUTPUT EXIT-CODE TIMED-OUT-P CANCELLED-P)."
   (let ((env (scrubbed-child-environment))
         (dir (or cwd (fs:cwd))))
     (if *command-executor-fn*
-        (multiple-value-bind (output code timed-out cancelled)
-            (funcall *command-executor-fn* argv :cwd dir :env env :timeout timeout)
-          (when (and on-output (stringp output) (plusp (length output)))
-            (ignore-errors (funcall on-output output)))
-          (values output code timed-out cancelled))
+        (funcall *command-executor-fn* argv :cwd dir :env env :timeout timeout)
         (let* ((out (make-string-output-stream))
                (proc (sb-ext:run-program (first argv) (rest argv)
                                          :search t
@@ -74,14 +67,11 @@ Returns (VALUES OUTPUT EXIT-CODE TIMED-OUT-P CANCELLED-P)."
                (timed-out nil)
                (cancelled nil))
           (flet ((pump ()
-                   "Read available child output into OUT and forward non-empty chunks to ON-OUTPUT."
+                   "Read available child output into OUT and return true when there was any."
                    (when (and proc-stream (open-stream-p proc-stream))
                      (let ((chunk (handler-case (drain-stream-chunk proc-stream)
                                     (error () ""))))
-                       (when (plusp (length chunk))
-                         (write-string chunk out)
-                         (when on-output
-                           (ignore-errors (funcall on-output chunk))))
+                       (write-string chunk out)
                        (plusp (length chunk))))))
             (unwind-protect
                  (progn
@@ -119,15 +109,10 @@ Returns (VALUES OUTPUT EXIT-CODE TIMED-OUT-P CANCELLED-P)."
                                do (cond
                                     ((eq ch :eof) (return))
                                     ((characterp ch)
-                                     (let ((rest (handler-case (drain-stream-chunk proc-stream)
-                                                   (error () "")))
-                                           (chunk-buf (make-string-output-stream)))
-                                       (write-char ch chunk-buf)
-                                       (write-string rest chunk-buf)
-                                       (let ((chunk (get-output-stream-string chunk-buf)))
-                                         (write-string chunk out)
-                                         (when on-output
-                                           (ignore-errors (funcall on-output chunk))))))
+                                     (write-char ch out)
+                                     (write-string (handler-case (drain-stream-chunk proc-stream)
+                                                     (error () ""))
+                                                   out))
                                     (t
                                      (sleep 0.01)))))))
               (ignore-errors (sb-ext:process-wait proc))
@@ -142,7 +127,7 @@ Returns (VALUES OUTPUT EXIT-CODE TIMED-OUT-P CANCELLED-P)."
   (handler-case
       (multiple-value-bind (output code)
           (run-process-supervised '("git" "status" "--short" "--branch")
-                                  :cwd cwd :timeout 5 :on-output nil)
+                                  :cwd cwd :timeout 5)
         (if (zerop code)
             (let ((trimmed (string-trim '(#\Newline #\Space) output)))
               (if (> (length trimmed) 1500)
@@ -151,7 +136,7 @@ Returns (VALUES OUTPUT EXIT-CODE TIMED-OUT-P CANCELLED-P)."
             ""))
     (error () "")))
 
-(defun host-exit (argv &key cwd (timeout 120) (on-output *command-output-fn*))
+(defun host-exit (argv &key cwd (timeout 120))
   "Run host program ARGV, a list of strings, in CWD on the host, outside the sandbox and
 without a shell. Shell interpreters are refused in every mode. In auto mode the call meets
 the fixed Data Handling denies and then the site approver, which denies when unsure; with no
@@ -174,7 +159,7 @@ refused, AGENT-ABORTED when cancelled. Returns a plist with :OK, :EXIT-CODE, :TI
         (error 'policy-denied :format-control "Host exit blocked (~a): ~a"
                               :format-arguments (list (getf audit :decision) (getf audit :reason))))
       (multiple-value-bind (raw-output exit-code timed-out cancelled)
-          (run-process-supervised argv :cwd dir :timeout timeout :on-output on-output)
+          (run-process-supervised argv :cwd dir :timeout timeout)
         (when cancelled
           (error 'agent-aborted :format-control "Host exit cancelled: ~{~a~^ ~}"
                                 :format-arguments (list argv)))

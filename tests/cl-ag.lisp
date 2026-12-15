@@ -859,21 +859,18 @@ configured server, and gateway-key pinning."
              (cl-ag:with-agent-scope (:llm comp-llm)
                (assert (string= "ok" (cl-ag:invoke "u4" :session sess))))
              (assert (= 2 summary-calls)))
-           (let* ((chunks nil)
-                  (out (multiple-value-bind (text code timed-out cancelled)
+           (let* ((out (multiple-value-bind (text code timed-out cancelled)
                            (cl-ag::run-process-supervised
                             '("sbcl" "--noinform" "--non-interactive"
                               "--eval" "(progn (write-line \"chunk-one\") (finish-output) (sleep 0.05) (write-line \"chunk-two\") (finish-output))")
                             :cwd project-dir
-                            :timeout 15
-                            :on-output (lambda (c) (push c chunks)))
+                            :timeout 15)
                          (assert (zerop code))
                          (assert (not timed-out))
                          (assert (not cancelled))
                          text)))
              (assert (search "chunk-one" out))
-             (assert (search "chunk-two" out))
-             (assert (plusp (length chunks))))
+             (assert (search "chunk-two" out)))
            (let* ((seen-prompts nil)
                   (seen-systems nil)
                   (llm-factory
