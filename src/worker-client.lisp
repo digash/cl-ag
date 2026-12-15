@@ -77,7 +77,7 @@ subdirectories with mode 0700. It lives under XDG_STATE_HOME or ~/.local/state."
 (defun nesting-shares ()
   "Return the directories `guix shell --nesting` shares writable, computed as Guix's
 nesting-mappings does: its cache directory and the user's profile and inferior GC-root
-directories. ROOT-EXPOSES mounts their parents read-only over them, so the container command
+directories. READ-ONLY-EXPOSES mounts their parents read-only over them, so the container command
 shares them again after the exposes."
   (let ((profiles (format nil "~a/profiles/per-user/~a"
                           (or (uiop:getenvp "GUIX_STATE_DIRECTORY") "/var/guix")
@@ -88,24 +88,43 @@ shares them again after the exposes."
           (format nil "~a/profiles" profiles)
           (format nil "~a/inferiors" profiles))))
 
-(defun root-exposes (&optional (root "/"))
-  "Return the host paths exposed read-only so the image sees the whole file system: each entry
-of ROOT, with a directory holding one of *GUIX-CONTAINER-PATHS* replaced by its own entries, and
-the container paths themselves left out. An entry stat refuses, such as a dangling symlink or a
-link into a directory the user cannot search, is left out too, since guix shell cannot mount it."
-  (flet ((entries (dir)
-           "Return the absolute paths of DIR's entries that stat accepts, without container paths."
-           (loop for name in (fs::dir-entries dir)
-                 for path = (format nil "~a/~a" (string-right-trim "/" dir) name)
-                 unless (or (member path *guix-container-paths* :test #'string=)
-                            (handler-case (progn (posix:stat path) nil)
-                              (posix:syscall-error () t)))
-                   collect path)))
-    (loop for path in (entries root)
-          nconc (if (some (lambda (c) (uiop:string-prefix-p (concatenate 'string path "/") c))
-                          *guix-container-paths*)
-                    (entries path)
-                    (list path)))))
+(defparameter *read-only-exposes* '("/var/guix/profiles" "/usr" "/lib" "/lib64" "/etc/ssl" "/etc/pki")
+  "Host paths exposed read-only to the image besides the home directory and the path variables'
+directories: Guix profiles, the distribution's programs and libraries, and CA certificates.")
+
+(defparameter *path-variable-scanner* (re:create-scanner "(?:PATH|DIRS)$|^GUIX_PROFILE$")
+  "Pattern matching the names of environment variables whose entries are exposed to the image.")
+
+(defun read-only-exposes (&optional (environment (scrubbed-child-environment)))
+  "Return (SOURCE . TARGET) read-only mounts, sorted by TARGET: the home directory,
+*READ-ONLY-EXPOSES*, and every absolute entry of ENVIRONMENT's path variables. SOURCE is the
+entry's resolved path and TARGET the path as named. An entry stat refuses, one in the store
+(--nesting mounts it), one holding a path the container supplies itself, or one under another
+mount is left out."
+  (let ((candidates nil) (kept nil))
+    (flet ((consider (path)
+             "Add PATH as a candidate unless it is left out."
+             (let ((target (fs:resolve-path path)))
+               (unless (or (handler-case (progn (posix:stat target) nil)
+                             (posix:syscall-error () t))
+                           (uiop:string-prefix-p "/gnu/store/" target)
+                           (some (lambda (c) (or (string= c target)
+                                                 (uiop:string-prefix-p
+                                                  (concatenate 'string (string-right-trim "/" target) "/") c)))
+                                 *guix-container-paths*))
+                 (pushnew (cons (fs:realpath-resolve target) target) candidates :test #'equal)))))
+      (consider (posix:getenv "HOME"))
+      (mapc #'consider *read-only-exposes*)
+      (dolist (entry environment)
+        (let ((eq-pos (position #\= entry)))
+          (when (and eq-pos (re:scan *path-variable-scanner* entry :end eq-pos))
+            (dolist (item (uiop:split-string (subseq entry (1+ eq-pos)) :separator ":"))
+              (when (uiop:string-prefix-p "/" item)
+                (consider item)))))))
+    (dolist (expose (sort candidates #'string< :key #'cdr) (nreverse kept))
+      (unless (some (lambda (k) (uiop:string-prefix-p (concatenate 'string (cdr k) "/") (cdr expose)))
+                    kept)
+        (push expose kept)))))
 
 (defun project-env-files (dir)
   "Return the files named .env under DIR."
@@ -124,8 +143,8 @@ link into a directory the user cannot search, is left out too, since guix shell 
 
 (defun worker-container-command (cwd state-dir &key mask-dir load-path dump)
   "Build (VALUES PROGRAM ARGS) launching cl-ag --worker, or the executable DUMP in its place,
-under `guix shell --container --network --nesting`. Exposes the whole file system read-only
-(ROOT-EXPOSES), shares again after them what --nesting shares writable (NESTING-SHARES), shares
+under `guix shell --container --network --nesting`. Exposes READ-ONLY-EXPOSES read-only,
+shares again after them what --nesting shares writable (NESTING-SHARES), shares
 CWD and STATE-DIR writable and preserves the environment. With MASK-DIR
 (holding an empty `file`), masks the project's .env files. .git/hooks and .git/config are
 mounted read-only."
@@ -140,7 +159,7 @@ mounted read-only."
         (list "shell" "--container" "--network" "--nesting" "--no-cwd")
         (when guix-dir (list (format nil "--load-path=~a" guix-dir)))
         (list "cl-ag" "--preserve=^")
-        (loop for path in (root-exposes) collect (expose path path))
+        (loop for (source . target) in (read-only-exposes) collect (expose source target))
         (loop for dir in (nesting-shares) collect (format nil "--share=~a=~a" dir dir))
         (list (format nil "--share=~a=~a" resolved-cwd resolved-cwd)
               (format nil "--share=~a=~a" state-dir state-dir))
