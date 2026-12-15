@@ -890,7 +890,7 @@ size against the window, the session's cumulative tokens and cost, and elapsed m
 (defun invoke (task &key session images cwd llm tools hooks
                          return-type return-parser
                          on-text-delta on-thought-delta
-                         on-tool-start on-tool-end on-tool-output
+                         on-tool-start on-tool-end
                          on-usage-update drain-steering-fn)
   "Run the Jaz-inspired Common Lisp agent loop for TASK and return the final result value.
 Propagates dynamic scopes, hooks, and recursion depth across nested invocations."
@@ -1008,11 +1008,7 @@ Propagates dynamic scopes, hooks, and recursion depth across nested invocations.
                                     (funcall on-tool-start cid cname
                                              (if spec (tool-spec-kind spec) "other")
                                              cargs))
-                                  (let* ((*command-output-fn*
-                                           (when on-tool-output
-                                             (lambda (chunk)
-                                               (funcall on-tool-output cid cname chunk))))
-                                         (res (execute-tool cname cargs active-tools :iteration iteration)))
+                                  (let ((res (execute-tool cname cargs active-tools :iteration iteration)))
                                     (setf messages
                                           (append messages
                                                   (list (list :role :tool-result

@@ -61,17 +61,15 @@ that session's context.")
 
 (defun image-file-tool (name args)
   "Run file tool NAME in the project's image through DISPATCH-TOOL, with ARGS' path resolved
-against *SESSION-CWD*, and return a tool result plist."
-  (let ((request (alexandria:copy-hash-table args)))
-    (setf (gethash "path" request) (resolve-tool-path (gethash "path" args)))
-    (multiple-value-bind (text ok images diff)
+against *SESSION-CWD*, and return a tool result plist. A successful write or edit carries
+:DIFF-ITEMS for the ACP diff view, built from the old and new text the image reported."
+  (let ((request (alexandria:copy-hash-table args))
+        (path (resolve-tool-path (gethash "path" args))))
+    (setf (gethash "path" request) path)
+    (multiple-value-bind (text ok images diff change)
         (worker-tool (ensure-worker-client (or *session-cwd* (fs:cwd))) name request)
-      (list :ok ok :text text :images images :diff diff :path (gethash "path" request)))))
-
-(defun display-file-text (path)
-  "Return the text of PATH for the ACP diff view, or NIL when it cannot be read."
-  (when (probe-file path)
-    (ignore-errors (uiop:read-file-string path))))
+      (list :ok ok :text text :images images :diff diff :path path
+            :diff-items (when (and ok change) (list (list* :path path change)))))))
 
 (defun make-file-tool-specs ()
   "Build the structured read, write, edit, ls, find, and grep tools, which run in the image."
@@ -95,14 +93,7 @@ against *SESSION-CWD*, and return a tool result plist."
                  (list "path" (schema-prop "string" "File path.")
                        "content" (schema-prop "string" "UTF-8 content."))
                  '("path" "content"))
-    :handler (lambda (args)
-               (let* ((old-text (display-file-text (resolve-tool-path (gethash "path" args))))
-                      (res (image-file-tool "write" args)))
-                 (append res
-                         (when (getf res :ok)
-                           (list :diff-items (list (list :path (getf res :path)
-                                                         :old-text old-text
-                                                         :new-text (gethash "content" args)))))))))
+    :handler (lambda (args) (image-file-tool "write" args)))
    (make-tool-spec
     :name "edit"
     :kind "edit"
@@ -117,15 +108,7 @@ against *SESSION-CWD*, and return a tool result plist."
                                                "newText" (schema-prop "string" "Replacement."))
                                          '("oldText" "newText"))))
                  '("path" "edits"))
-    :handler (lambda (args)
-               (let* ((old-text (display-file-text (resolve-tool-path (gethash "path" args))))
-                      (res (image-file-tool "edit" args))
-                      (new-text (and (getf res :ok) (display-file-text (getf res :path)))))
-                 (append res
-                         (when (stringp new-text)
-                           (list :diff-items (list (list :path (getf res :path)
-                                                         :old-text old-text
-                                                         :new-text new-text))))))))
+    :handler (lambda (args) (image-file-tool "edit" args)))
    (make-tool-spec
     :name "ls"
     :kind "read"
@@ -184,8 +167,7 @@ signalling POLICY-DENIED otherwise, and return the MCP result."
     :description "Eval Common Lisp in the project's shared SBCL image."
     :parameters (schema-object
                  (list "code" (schema-prop "string" "CL form(s).")
-                       "timeout" (schema-prop "integer" "Timeout sec (default 60)." "minimum" 1 "maximum" 86400)
-                       "reset" (schema-prop "boolean" "Restart image first."))
+                       "timeout" (schema-prop "integer" "Timeout sec (default 60)." "minimum" 1 "maximum" 86400))
                  '("code"))
     :handler (lambda (args)
                (let ((client (ensure-worker-client (or *session-cwd* (fs:cwd)))))
@@ -193,7 +175,6 @@ signalling POLICY-DENIED otherwise, and return the MCP result."
                      (worker-eval client
                                   (gethash "code" args)
                                   :timeout (or (gethash "timeout" args) 60)
-                                  :reset (gethash "reset" args)
                                   :session *session-id*)
                    (list :ok ok :text text :images images :diff diff)))))
    (make-tool-spec

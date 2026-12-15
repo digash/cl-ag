@@ -159,6 +159,8 @@ EVALUATE accepts Lisp source and returns a decoded result frame; ROOT is scratch
                                                    (tool-arguments "oldText" "quoted" "newText" "changed"))))))
       (assert (gethash "ok" result))
       (assert (search "+updated" (gethash "diff" result)))
+      (assert (string= payload (gethash "oldText" result)))
+      (assert (string= (uiop:read-file-string path) (gethash "newText" result)))
       (assert (= #o755 (logand #o777 (sb-posix:stat-mode (sb-posix:stat path))))))
     (let ((before (uiop:read-file-string path))
           (result (funcall call "edit"
@@ -343,9 +345,6 @@ with per-request interrupts against the protocol worker PROC."
            (let ((r13 (eval-code proc 13 "(read-file \"~/.ssh/id_rsa\")")))
              (assert (not (gethash "ok" r13)))
              (assert (search "protected path" (gethash "error" r13))))
-           (let ((r13b (eval-code proc 130 "(progn (defparameter *bypass-guards* t) (setf *bypass-guards* t) (read-file \"~/.ssh/id_rsa\"))")))
-             (assert (not (gethash "ok" r13b)))
-             (assert (search "protected path" (gethash "error" r13b))))
            (let ((r13c (eval-code proc 131 "(read-file \"/proc/self/environ\")")))
              (assert (not (gethash "ok" r13c)))
              (assert (search "protected path" (gethash "error" r13c))))

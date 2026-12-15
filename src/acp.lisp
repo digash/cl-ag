@@ -150,7 +150,7 @@ over stdio or a controller socket connection."))
                         "description" "Show detailed token and context usage for this session or all sessions."
                         "input" (json-object "hint" "optional: all"))
            (json-object "name" "reset"
-                        "description" "Clear conversation history and reset the SBCL worker.")
+                        "description" "Clear this session's conversation and its context in the image.")
            (json-object "name" "help"
                         "description" "List available slash commands.")))
         (skill-commands
@@ -677,15 +677,13 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
        t)
       ((string= trimmed "/reset")
        (setf (session-messages session) nil
-             (session-last-input-tokens session) 0
-             (session-image-context session) nil)
-       (when *worker-client*
-         (worker-close *worker-client*))
+             (session-last-input-tokens session) 0)
+       (push-image-context session nil)
        (acp-send-usage-update server session)
        (acp-send-update server (session-id session)
                         (json-object "sessionUpdate" "agent_message_chunk"
                                      "content" (json-object "type" "text"
-                                                            "text" "Cleared conversation history and reset SBCL worker.")))
+                                                            "text" "Cleared this session's conversation and its context in the image.")))
        t)
       ((string= trimmed "/help")
        (acp-send-update server (session-id session)
@@ -699,8 +697,7 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
   "Execute one ACP session/prompt turn for SESSION and reply with stopReason and usage."
   (let* ((sid (session-id session))
          (cancel-flag (or pre-cancel-flag (list nil)))
-         (replied-p nil)
-         (tool-output-buffers (make-hash-table :test #'equal)))
+         (replied-p nil))
     (unless pre-cancel-flag
       (bt:with-lock-held ((acp-state-lock server))
         (setf (gethash sid (acp-cancel-flags server)) cancel-flag
@@ -746,7 +743,7 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
                                       active-thought-buf nil
                                       last-thought-title ""
                                       last-thought-emit 0))))
-                       (record-user-request (session-cwd session) prompt-text)
+                       (record-user-request prompt-text)
                        (when (zerop (length (session-title session)))
                          (let ((title (sanitize-session-title prompt-text)))
                            (when (plusp (length title))
@@ -823,7 +820,6 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
                                         :on-tool-start
                                         (lambda (cid name kind raw-args)
                                           (finish-active-thought)
-                                          (setf (gethash cid tool-output-buffers) (make-string-output-stream))
                                           (let ((locations (acp-tool-call-locations name raw-args (session-cwd session)))
                                                 (update (json-object "sessionUpdate" "tool_call"
                                                                      "toolCallId" cid
@@ -834,32 +830,9 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
                                             (when locations
                                               (setf (gethash "locations" update) locations))
                                             (acp-send-update server sid update)))
-                                        :on-tool-output
-                                        (lambda (cid name chunk)
-                                          (declare (ignore name))
-                                          (let ((buf (gethash cid tool-output-buffers)))
-                                            (when (and buf (stringp chunk) (plusp (length chunk)))
-                                              (write-string chunk buf)
-                                              (let* ((accum (get-output-stream-string buf))
-                                                     (capped (if (> (length accum) *max-inline-bytes*)
-                                                                 (subseq accum (- (length accum) *max-inline-bytes*))
-                                                                 accum)))
-                                                (write-string capped buf)
-                                                (acp-send-update
-                                                 server sid
-                                                 (json-object
-                                                  "sessionUpdate" "tool_call_update"
-                                                  "toolCallId" cid
-                                                  "status" "in_progress"
-                                                  "content" (vector (json-object
-                                                                     "type" "content"
-                                                                     "content" (json-object
-                                                                                "type" "text"
-                                                                                "text" capped)))))))))
                                         :on-tool-end
                                         (lambda (cid name res)
                                           (declare (ignore name))
-                                          (remhash cid tool-output-buffers)
                                           (acp-send-update
                                            server sid
                                            (json-object
@@ -1010,7 +983,7 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
                               (gethash sid (acp-steering-queues server)))
                         t))))
              (when injected
-               (record-user-request cwd text))
+               (record-user-request text))
              (acp-send-result server id
                               (json-object "outcome"
                                            (if injected "injected" "promptRequired")))))))

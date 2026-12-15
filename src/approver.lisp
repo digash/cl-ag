@@ -26,38 +26,31 @@ Change it with SET-PERMISSION-MODE; sessions never rebind it.")
 (defvar *audit-log-fn* nil
   "Optional callback (LAMBDA (RECORD)) recording every host-exit and MCP authorization decision.")
 
-(defvar *user-requests* (make-hash-table :test #'equal)
-  "Controller-held recent user requests per project directory, newest first.")
+(defvar *user-requests* nil
+  "Controller-held recent user requests of every session in the project, newest first.")
 
 (defvar *user-requests-lock* (bt:make-lock "cl-ag-user-requests")
   "Lock guarding *USER-REQUESTS*.")
 
 (defparameter *user-request-limit* 10
-  "Number of recent user requests kept per project for the approver.")
+  "Number of recent user requests kept for the approver.")
 
-(defun user-requests-key (cwd)
-  "Return the *USER-REQUESTS* key for project directory CWD."
-  (string-right-trim "/" (or cwd "")))
-
-(defun record-user-request (cwd text &key (max-chars 500))
-  "Record user request TEXT, as it arrived from a front end, for the project at CWD.
+(defun record-user-request (text &key (max-chars 500))
+  "Record user request TEXT, as it arrived from a front end, for the approver.
 TEXT is truncated to MAX-CHARS; blank text is ignored."
   (let ((trimmed (string-trim '(#\Space #\Tab #\Newline #\Return) (or text ""))))
     (when (plusp (length trimmed))
       (let ((entry (if (> (length trimmed) max-chars)
                        (format nil "~a..." (subseq trimmed 0 (- max-chars 3)))
-                       trimmed))
-            (key (user-requests-key cwd)))
+                       trimmed)))
         (bt:with-lock-held (*user-requests-lock*)
-          (let ((list (cons entry (gethash key *user-requests*))))
-            (setf (gethash key *user-requests*)
-                  (subseq list 0 (min (length list) *user-request-limit*)))))
+          (let ((list (cons entry *user-requests*)))
+            (setf *user-requests* (subseq list 0 (min (length list) *user-request-limit*)))))
         entry))))
 
-(defun recent-user-requests (cwd &optional (limit 5))
-  "Return up to LIMIT recent user requests of every session in the project at CWD, oldest first."
-  (let ((list (bt:with-lock-held (*user-requests-lock*)
-                (gethash (user-requests-key cwd) *user-requests*))))
+(defun recent-user-requests (&optional (limit 5))
+  "Return up to LIMIT recent user requests of every session in the project, oldest first."
+  (let ((list (bt:with-lock-held (*user-requests-lock*) *user-requests*)))
     (reverse (subseq list 0 (min limit (length list))))))
 
 (defun read-user-instructions (&optional (max-chars 10000))
@@ -98,7 +91,7 @@ A project's AGENTS.md is never read here, so repository text cannot widen what t
 
 (defun approver-request (argv cwd &key repo-summary)
   "Build the approver request plist for ARGV in CWD from controller-held state only."
-  (let ((recent (recent-user-requests cwd)))
+  (let ((recent (recent-user-requests)))
     (list :argv argv :cwd cwd
           :task (or (first (last recent)) "")
           :recent-tasks recent

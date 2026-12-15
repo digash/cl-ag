@@ -157,10 +157,12 @@ Stops cleanly at EOF, on data \"[DONE]\", or when CANCEL-CHECK returns true."
       (flush))))
 
 (defun write-private-spill (prefix text)
-  "Write TEXT to an exclusively created mode-0600 file in /tmp and return its path."
-  (let ((fs::*bypass-guards* t))
+  "Write TEXT to an exclusively created mode-0600 file in the spill subdirectory of the
+project's state directory, where the image can read it, and return its path."
+  (let* ((fs::*bypass-guards* t)
+         (state (worker-state-directory (or (worker-cwd (ensure-worker-client)) (fs:cwd)))))
     (multiple-value-bind (fd path)
-        (posix:mkstemp (format nil "/tmp/~a-~d-XXXXXX" prefix (posix:getpid)))
+        (posix:mkstemp (format nil "~a/spill/~a-~d-XXXXXX" state prefix (posix:getpid)))
       (let ((stream nil))
         (unwind-protect
              (progn
@@ -172,7 +174,7 @@ Stops cleanly at EOF, on data \"[DONE]\", or when CANCEL-CHECK returns true."
 
 (defun truncate-utf8-with-spill (prefix text &key (max-bytes *max-inline-bytes*)
                                                   (max-lines *max-inline-lines*))
-  "Truncate TEXT to MAX-BYTES of UTF-8 and MAX-LINES, spilling full TEXT to /tmp.
+  "Truncate TEXT to MAX-BYTES of UTF-8 and MAX-LINES, spilling full TEXT with WRITE-PRIVATE-SPILL.
 Returns (VALUES INLINE-TEXT TRUNCATED-P FULL-PATH)."
   (let ((bytes 0)
         (lines 0)

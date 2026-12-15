@@ -15,8 +15,6 @@
            #:load-policy
            #:check-path
            #:protected-path-p
-           #:loopback-host-p
-           #:internal-host-p
            #:resolve-path
            #:realpath-resolve
            #:cwd
@@ -128,7 +126,6 @@ and short package-local nicknames for all preloaded Guix Common Lisp libraries."
            #:policy-denied
            #:*http-request-fn*
            #:*command-executor-fn*
-           #:*command-output-fn*
            #:*audit-log-fn*
            #:*active-hooks*
            #:*tool-scope*
