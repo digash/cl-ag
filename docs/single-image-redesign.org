@@ -2,9 +2,11 @@
 
 * Status
 
-Design agreed on 2026-12-14. Nothing is implemented. Several parts rest on
-reading source rather than running it; they are listed under
-[[*Not verified][Not verified]].
+Design agreed on 2026-12-14 and implemented on =main= the same day, apart
+from step 1 of [[*Order of work][Order of work]], the baseline, which was
+not recorded. Choices the design leaves open are listed under
+[[*Implementation choices][Implementation choices]]; what still rests on
+reading source is under [[*Not verified][Not verified]].
 
 An earlier design kept structured tools primary and Lisp evaluation optional,
 because making the model write Lisp for routine file work caused quoting and
@@ -117,7 +119,8 @@ launches it.
 - The image stays up until it is explicitly killed. It does not exit when its
   last client disconnects. The controller stays up with it, because it owns
   the pipe to the image.
-- Undecided: the command that kills an image.
+- =cl-ag --kill= kills an image: the controller dumps it, then stops it and
+  itself.
 
 ** Functions and how each programmer calls them
 
@@ -242,8 +245,9 @@ What changes:
   call =check-path=, so they keep refusing the protected paths; arbitrary Lisp
   in the image is bounded by the mounts alone.
 - =.git/hooks= and =.git/config= are mounted read-only, so the image cannot
-  plant a command that git later runs outside the sandbox. =.env= files found
-  at start are masked; ones created later are not covered.
+  plant a command that git later runs outside the sandbox. Only those present
+  at start are covered, as with =.env= files: those found at start are
+  masked; ones created later are not covered.
 
 ** Slynk in the image
 
@@ -342,17 +346,20 @@ disconnects.
 
 * Open security items
 
-These were raised during the review and are not yet decided.
+These were raised during the review. All four are settled.
 
 1. The approver request carries the project's =AGENTS.md=
    (=read-project-instructions=). An approver that lets that text widen what
    counts as in scope can be steered by a hostile repository, and auto mode
    has no human fallback. Recommended: send only
    =~/.config/cl-ag/AGENTS.md=, or pass project text as explicitly untrusted
-   data.
+   data. Settled with the first: the request's =:user-instructions= holds
+   only =~/.config/cl-ag/AGENTS.md=.
 2. =compact-session= stores its summary with role =:user=, so text derived
    from tool output can reach the approver as a user request. Found by reading
-   the code; not tested.
+   the code; not tested. Settled: the summary has role =:summary=, and the
+   approver's requests come from the controller's own copy, never from
+   session messages.
 3. A cl-mcp HTTP service on loopback is reachable from the image, which now
    has the host network. Its =repl-eval= runs unsandboxed as the user, and a
    call made straight from the image does not pass the controller, so it is
@@ -365,7 +372,8 @@ These were raised during the review and are not yet decided.
    image's environment. Tested against cl-mcp 4.0.0: a request without the
    token got HTTP 401.
 4. The MCP client sends the gateway bearer token to every server it calls. It
-   must not send it to cl-mcp. Pin the token to the gateway host.
+   must not send it to cl-mcp. Pin the token to the gateway host. Settled: the
+   gateway key goes only to the gateway's host.
 
 Resolved by the design: today =sh -c "scp …"= goes to the approver while
 =scp …= is denied outright, because the network-copy check looks only at the
@@ -375,16 +383,45 @@ interpreters.
 
 * Not verified
 
-- That Slynk loads and runs inside the sandboxed image, and that its contrib
-  modules need no loading at run time.
-- That HTTPS works inside the container, and where the CA bundle comes from.
-- That an SBCL image dumped inside the container restarts under =guix shell=.
+Tested since the design: Slynk runs in the sandboxed image and Sly connects
+without loading contribs at run time; HTTPS works inside the container; git
+and guix run inside it; a dump restarts under =guix shell= with its state and
+the same mounts.
+
 - The whole-file-system expose on a foreign distribution.
-- That store programs such as git run inside the sandbox.
-- That an image restarted from a dump re-enters the sandbox cleanly.
 - How agent-shell handles live updates from a turn it did not start.
 - That a gateway gives Claude models prompt caching and reasoning over the
   Responses API.
+
+* Implementation choices
+
+Details the design does not state, chosen during implementation:
+
+- *Kill command:* =cl-ag --kill [--cwd DIR]= sends =_image/kill= over the
+  controller socket; the controller dumps the image, stops it and exits.
+- *State directory files:* =controller.sock=, =controller.lock=,
+  =controller.log=, =worker.log=, =slynk-port=, =image.dump= and =spill/=
+  under =$XDG_STATE_HOME/cl-ag/projects/<name>-<hash>/=.
+- *Controller start:* the first client starts =cl-ag --controller= from its
+  own executable and environment and waits up to 60 seconds for the socket.
+  The image starts with the controller.
+- *Dump on request:* =(dump-image)= in the image.
+- *Dump on idle:* when a request has run since the last dump, none is
+  running, and none has come for 600 seconds; checked every 10 seconds.
+- *Dump file:* written as =image.dump.new= and renamed when complete. A dump
+  that does not start is left in place and a fresh image starts.
+- *Context:* the session's message list in its saved shape, without images.
+  An edit is malformed when a message has an unknown role, non-string
+  content or a malformed tool call.
+- *Meter:* =[turn N | context U/W | tokens T | $C | M min]=, where the turn
+  counts model calls in the current prompt and the minutes run from its
+  start.
+- *Approver:* a site extension sets =cl-ag:*approver*= globally.
+- *MCP token:* =tokenVariable= on a server names the controller's environment
+  variable holding its token; that variable is scrubbed from the image and
+  from host programs.
+- *Slynk:* closing an already closed channel does nothing, which works around
+  Slynk 1.0.43's disconnect race that otherwise halted the image.
 
 * Deferred
 
