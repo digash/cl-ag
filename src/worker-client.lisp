@@ -74,6 +74,20 @@ subdirectories with mode 0700. It lives under XDG_STATE_HOME or ~/.local/state."
     (dolist (sub '("" "/spill" "/cache") dir)
       (fs:mkdir (concatenate 'string dir sub) :mode #o700))))
 
+(defun nesting-shares ()
+  "Return the directories `guix shell --nesting` shares writable, computed as Guix's
+nesting-mappings does: its cache directory and the user's profile and inferior GC-root
+directories. ROOT-EXPOSES mounts their parents read-only over them, so the container command
+shares them again after the exposes."
+  (let ((profiles (format nil "~a/profiles/per-user/~a"
+                          (or (uiop:getenvp "GUIX_STATE_DIRECTORY") "/var/guix")
+                          (or (uiop:getenvp "USER") (uiop:getenvp "LOGNAME")
+                              (posix:passwd-name (posix:getpwuid (posix:getuid)))))))
+    (list (format nil "~a/guix" (or (uiop:getenvp "XDG_CACHE_HOME")
+                                    (format nil "~a/.cache" (posix:getenv "HOME"))))
+          (format nil "~a/profiles" profiles)
+          (format nil "~a/inferiors" profiles))))
+
 (defun root-exposes ()
   "Return the host paths exposed read-only so the image sees the whole file system: each entry
 of /, with a directory holding one of *GUIX-CONTAINER-PATHS* replaced by its own entries, and
@@ -108,7 +122,8 @@ the container paths themselves left out."
 (defun worker-container-command (cwd state-dir &key mask-dir load-path dump)
   "Build (VALUES PROGRAM ARGS) launching cl-ag --worker, or the executable DUMP in its place,
 under `guix shell --container --network --nesting`. Exposes the whole file system read-only
-(ROOT-EXPOSES), shares CWD and STATE-DIR writable and preserves the environment. With MASK-DIR
+(ROOT-EXPOSES), shares again after them what --nesting shares writable (NESTING-SHARES), shares
+CWD and STATE-DIR writable and preserves the environment. With MASK-DIR
 (holding an empty `file`), masks the project's .env files. .git/hooks and .git/config are
 mounted read-only."
   (let ((resolved-cwd (fs:realpath-resolve cwd))
@@ -123,6 +138,7 @@ mounted read-only."
         (when guix-dir (list (format nil "--load-path=~a" guix-dir)))
         (list "cl-ag" "--preserve=^")
         (loop for path in (root-exposes) collect (expose path path))
+        (loop for dir in (nesting-shares) collect (format nil "--share=~a=~a" dir dir))
         (list (format nil "--share=~a=~a" resolved-cwd resolved-cwd)
               (format nil "--share=~a=~a" state-dir state-dir))
         (loop for sub in '(".git/hooks" ".git/config")
