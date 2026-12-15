@@ -41,6 +41,18 @@ With =pass= installed the corresponding fallback entries are
 =openai.com/api-key= and =anthropic.com/api-key=. CL-AG reads the first
 line and caches it for the process lifetime.
 
+For Claude, a nonempty =ANTHROPIC_API_KEY= in the environment takes
+precedence. Otherwise cl-ag reads =claudeAiOauth.accessToken= from
+=~/.claude/.credentials.json= on each request and sends it as a bearer token
+with the Anthropic OAuth beta header. A missing file or missing or empty
+token falls back to =anthropic.com/api-key= in pass.
+=ANTHROPIC_OAUTH_TOKEN= is not used.
+cl-ag offers no Claude subscription sign-in and never modifies or refreshes
+Claude Code's credentials. Updates made by Claude Code take effect on the
+next request. When the file is needed, an unreadable or malformed file
+reports an error without revealing credential contents. A rejected token
+reports an error without retrying with the API key.
+
 #+begin_src sh
 cl-ag
 cl-ag --model claude-opus-5-5
@@ -98,7 +110,8 @@ gateway's host, and no token otherwise.
 
 A server behind OAuth is logged in to from a session, as Claude Code does
 it. =/mcp= lists the configured servers with their login state; =/mcp login
-NAME= logs in to one:
+NAME= logs in to one, and =/mcp login all= refreshes or logs in to every
+server that is not currently logged in, one at a time:
 
 1. An unauthenticated request to the server answers HTTP 401; the
    =resource_metadata= URL in its =WWW-Authenticate= header, or else
@@ -282,16 +295,20 @@ and sees the whole store read-only, and Guix works inside it. Without
   read-only. Also writable is what =--nesting= shares: =~/.cache/guix= and
   the user's profile and inferior GC-root directories under
   =/var/guix/profiles/per-user/=, shared again after the read-only exposes.
-- Read-only: the whole host file system, exposed entry by entry from =/=.
-  Only the paths the container supplies itself are the container's own:
-  =/proc=, =/sys=, =/dev=, =/tmp=, =/bin/sh=, =/etc/passwd= and
-  =/etc/group=.
+- Read-only: the home directory; =/var/guix/profiles=; =/usr=, =/lib= and
+  =/lib64= for the distribution's programs and libraries; =/etc/ssl= and
+  =/etc/pki= for CA certificates; and every directory named by a path
+  variable (a name ending in =PATH= or =DIRS=, or =GUIX_PROFILE=). An entry
+  =stat= refuses, one in the store (which =--nesting= mounts), one holding
+  a path the container supplies itself (=/proc=, =/sys=, =/dev=, =/tmp=,
+  =/bin/sh=, =/etc/passwd=, =/etc/group=) or one under another mount is
+  left out. The rest of the host, such as the rest of =/etc=, =/var=,
+  =/boot= and =/run/user=, is not visible.
 - =.git/hooks= and =.git/config= are mounted read-only. The =.env= files
   present when the image starts are masked with an empty file.
 
 The environment is preserved inside the container with credentials
-scrubbed, and the home directory is visible read-only with the rest of the
-file system. Mounts and namespaces are the
+scrubbed, and the home directory is visible read-only. Mounts and namespaces are the
 only boundary: Lisp in the image may run programs and open sockets, while
 the file tools still refuse protected paths. Startup errors go to
 =worker.log= in the state directory. During local development,
