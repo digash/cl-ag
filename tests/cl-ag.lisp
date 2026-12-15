@@ -1752,8 +1752,8 @@ up to and including its reply, newest first."
 
 (defun check-controller-and-relay (root)
   "Verify that relayed ACP clients of one project share one controller and image: a definition
-made by one client's session is seen by the other's, a mode chosen by one is announced to the
-other, and the image outlives both clients."
+made by one client's session is seen by the other's and by a later -p client, a mode chosen by
+one is announced to the other, and the image outlives every client."
   (let* ((dir (string-right-trim "/" (namestring root)))
          (project (format nil "~a/shared-project" dir))
          (old-state (sb-posix:getenv "XDG_STATE_HOME"))
@@ -1770,7 +1770,8 @@ other, and the image outlives both clients."
                                                       (if (search "define" (getf newest :content))
                                                           "(defparameter cl-user::*shared-image-value* 41)"
                                                           "(1+ cl-user::*shared-image-value*)"))
-                                      (cl-ag:make-llm-response :text "ok"))))))))
+                                      (cl-ag:make-llm-response
+                                       :text (format nil "ok ~a" (getf newest :content))))))))))
     (ensure-directories-exist (format nil "~a/" project))
     (unwind-protect
          (progn
@@ -1807,6 +1808,10 @@ other, and the image outlives both clients."
                    (close to-b)
                    (bt:join-thread thread-a)
                    (bt:join-thread thread-b)
+                   (let ((printed (with-output-to-string (*standard-output*)
+                                    (assert (cl-ag::run-cli-client
+                                             (cl-ag::parse-cli-args (list "-p" "use it" "--cwd" project)))))))
+                     (assert (search "=> 42" printed)))
                    (assert (eq worker cl-ag:*worker-client*))
                    (assert (cl-ag-worker:context sid-a))
                    (assert (cl-ag-worker:context sid-b)))))
