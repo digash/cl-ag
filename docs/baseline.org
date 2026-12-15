@@ -1,0 +1,54 @@
+#+title: cl-ag Baseline Before and After the Single-Image Redesign
+
+Step 1 of the redesign's order of work. The baseline was recorded after the
+redesign was implemented, by building the pre-redesign commit =0eb5234=, and
+the same four tasks were then run on the redesigned =main= (=4d553c1=).
+
+* How it was produced
+
+- Model: the site gateway's default model, effort medium, both runs on
+  2026-12-15.
+- Build: =make-cl-ag= from each commit's =modules/cl-ag/packages/agent.scm=
+  with a site extension that loads the user's =gateway.lisp= (models and the
+  site approver) and pushes a =trajectory-recorder= onto
+  =*active-hooks*= at startup, writing to =$CL_AG_TRAJECTORY=. Approver calls
+  are reported to the recorder by an =:around= method on
+  =evaluate-approval=.
+- Sessions: one fresh =cl-ag -p TASK --cwd proj= per task in a scratch git
+  project, reset between tasks. The old harness ran with
+  =--permission-mode auto=; the new one in its default =auto=, with its own
+  state directory per task and =cl-ag --kill= after each.
+- Tasks:
+  1. Summarize README.org in one sentence.
+  2. Create fib.lisp defining (fib n) recursively, then evaluate (fib 10) and
+     report the value.
+  3. Show the git status and the last commit message.
+  4. Find every TODO in the project and list file:line for each.
+
+* Results
+
+Input tokens include cached tokens.
+
+| Task | Harness | Turns | Tool calls | Timeouts | Approver calls | Input | Output | Cached | Cost USD | Wall s | OK |
+|------+---------+-------+------------+----------+----------------+-------+--------+--------+----------+--------+----|
+|    1 | old     |     2 | read 1     |        0 |              0 |  3221 |     58 |   1574 |   0.0233 |    3.7 | ✓  |
+|    1 | new     |     2 | read 1     |        0 |              0 |  3208 |     58 |   1550 |   0.0234 |    3.7 | ✓  |
+|    2 | old     |     3 | write 1, lisp 1 |   0 |              0 |  5050 |    167 |   3284 |   0.0313 |    5.1 | ✓  |
+|    2 | new     |     3 | write 1, lisp 1 |   0 |              0 |  5126 |    182 |   3294 |   0.0328 |    5.9 | ✓  |
+|    3 | old     |     2 | git 2      |        0 |              0 |  3271 |    121 |   1575 |   0.0268 |    3.4 | ✓  |
+|    3 | new     |     3 | lisp 2 (3 host-exit) | 0 |            3 |  5064 |    127 |   3241 |   0.0301 |   10.5 | ✓  |
+|    4 | old     |     7 | grep 3, read 2, find 1, ls 1 | 0 |    0 | 12600 |    399 |  10498 |   0.0527 |   14.3 | ✓  |
+|    4 | new     |     5 | read 2, grep 2, find 1, ls 1 | 0 |        0 |  9001 |    313 |   6867 |   0.0457 |    8.7 | ✓  |
+|------+---------+-------+------------+----------+----------------+-------+--------+--------+----------+--------+----|
+| All  | old     |    14 |         12 |        0 |              0 | 24142 |    745 |  16931 |   0.1341 |   26.5 | 4/4 |
+| All  | new     |    13 |         11 |        0 |              3 | 22399 |    680 |  14952 |   0.1320 |   28.8 | 4/4 |
+
+* Reading
+
+- Four short tasks on one model are too few to measure a difference; costs
+  are within 2% overall.
+- Git moved from the =git= tool, which the old policy allowed without the
+  approver, to =host-exit= from =lisp=, which in auto asks the approver for
+  each call. That accounts for task 3's three approver calls and longer wall
+  time.
+- No task hit a timeout in either harness.
