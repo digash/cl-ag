@@ -75,7 +75,7 @@ in shell. The measured gains may not carry over.
 | Host exit | Exists in both modes; unchecked in bypass |
 | Fixed Data Handling denies | Apply to host programs in auto; absent in bypass |
 | Network | The image shares the host network |
-| Mounts | Writable: the project, a state directory and a private =/tmp=. Read-only: the whole host file system, exposed entry by entry from =/= |
+| Mounts | Writable: the project, a state directory and a private =/tmp=. Read-only: the home directory, the directories named by path variables, =/var/guix/profiles=, =/usr=, =/lib=, =/lib64=, =/etc/ssl= and =/etc/pki= |
 | Image start | On demand per project, by the first client to open it |
 | Image lifetime | Stays up until explicitly killed |
 | cl-mcp | Stays a standalone service; not embedded |
@@ -92,7 +92,7 @@ Two processes per project.
 - *Image.* This is cl-ag: one long-running SBCL inside the sandbox. It holds
   the functions, the REPL state, every model's context and Slynk. It has the
   network; the environment is scrubbed of credentials, but the credential
-  directories are readable with the rest of the file system.
+  directories are readable with the rest of the home directory.
 - *Controller.* The model's front end, as Emacs is the human's. It runs outside
   the sandbox, holds the API key, calls the model, speaks ACP, runs the host
   exit and calls the approver. The first =cl-ag --acp= for a project starts it;
@@ -198,22 +198,31 @@ minutes. Appending there leaves the cached prefix intact.
 
 ** Sandbox
 
-The image runs under =guix shell --container --network --nesting= with the
-whole host file system exposed read-only. It gives private mount, PID, IPC,
-UTS and user namespaces, a private =/tmp= and its own =/proc=, which shows
-only the image's processes.
+The image runs under =guix shell --container --network --nesting= with a
+short list of host paths exposed read-only. It gives private mount, PID,
+IPC, UTS and user namespaces, a private =/tmp= and its own =/proc=, which
+shows only the image's processes.
 
 - =--network= shares the host network and mounts =resolv.conf=, =hosts=,
   =nsswitch.conf=, =services= and =protocols=.
 - =--nesting= mounts the whole =/gnu/store= read-only and makes Guix usable
   inside the container. It also shares, writable, the Guix daemon socket,
   =~/.cache/guix= and the profile and inferior GC-root directories.
-- =--expose= mounts every entry of =/= read-only at its own path, so the
-  image sees the whole host file system, the home directory included. Guix
-  cannot expose =/= itself, and it supplies some paths itself: =/proc=,
-  =/sys=, =/dev=, =/tmp=, =/bin/sh=, =/etc/passwd= and =/etc/group=. Those
-  stay the container's own; =/bin= and =/etc= are exposed entry by entry
-  around them. The environment is preserved.
+- =--expose= mounts read-only, each at its own path:
+
+  | Expose | For |
+  |--------+-----|
+  | the home directory | the user's files, configuration and checkouts |
+  | directories named by path variables | where programs and libraries come from: every entry of a variable whose name ends in =PATH= or =DIRS=, and =GUIX_PROFILE= |
+  | =/var/guix/profiles= | the targets of the profile links |
+  | =/usr=, =/lib=, =/lib64= | the distribution's programs and libraries on a foreign distribution |
+  | =/etc/ssl=, =/etc/pki= | CA certificates |
+
+  An entry =stat= refuses, one in the store, one holding a path the
+  container supplies itself (=/proc=, =/sys=, =/dev=, =/tmp=, =/bin/sh=,
+  =/etc/passwd=, =/etc/group=) or one under another mount is left out. The
+  rest of the host, such as the rest of =/etc=, =/var=, =/boot= and
+  =/run/user=, is not visible. The environment is preserved.
 
 Writable mounts are kept to the minimum:
 
@@ -226,9 +235,11 @@ ASDF's compile cache, =~/.cache/common-lisp=, is read-only like the rest of
 the home directory, so the image keeps its own compile cache under the state
 directory.
 
-Tested on a Guix System host: writes to =/etc= and the home directory failed
-with a read-only error, the project and =/tmp= were writable, =/tmp= held
-only the image's files, and =git= and =guix= ran inside the container.
+Tested on a Guix System host and on RHEL: writes to the home directory
+failed with a read-only error, the project and =/tmp= were writable, =/tmp=
+held only the image's files and =/run/user/UID= was empty, and =git=,
+=guix shell=, HTTPS and, on RHEL, =/usr/bin= programs ran inside the
+container.
 
 What changes:
 
@@ -307,9 +318,10 @@ disconnects.
 
 * Accepted consequences
 
-- *The image can read every file the user can read,* credential directories
-  such as =~/.ssh= and =~/.password-store= included, and with the host network
-  it can send them anywhere. The file tools still refuse the protected paths;
+- *The image can read the whole home directory,* credential directories such
+  as =~/.ssh= and =~/.password-store= and the MCP tokens in
+  =~/.config/cl-ag/.credentials.json= included, and with the host network it
+  can send them anywhere. The file tools still refuse the protected paths;
   arbitrary Lisp in the image does not.
 - *In-image code can send data anywhere.* The image has the host network and
   nothing checks its connections in either mode. For code running in the image
@@ -389,7 +401,7 @@ without loading contribs at run time; HTTPS works inside the container; git
 and guix run inside it; a dump restarts under =guix shell= with its state and
 the same mounts.
 
-- The whole-file-system expose on a foreign distribution.
+- The read-only exposes on a foreign distribution other than RHEL.
 - How agent-shell handles live updates from a turn it did not start.
 - That a gateway gives Claude models prompt caching and reasoning over the
   Responses API.
@@ -444,7 +456,7 @@ the image.
    approver calls, tokens and cost per session. cl-ag has no benchmark, so the
    paper's numbers cannot be assumed.
 2. Sandbox: switch to the guix backend with =--network=, =--nesting= and the
-   whole file system exposed read-only; delete =contain.lisp=; add the =.git= and =.env= mounts;
+   read-only exposes; delete =contain.lisp=; add the =.git= and =.env= mounts;
    remove the guards. Drop =run=, =git= and =invoke=, widen the timeout,
    shorten the prompt.
 3. One image per project: the relay socket, the file tools dispatched in the
