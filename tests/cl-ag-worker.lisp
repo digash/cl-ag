@@ -438,6 +438,53 @@ image as the NDJSON protocol, and that a second close of a Slynk channel is harm
            (assert (string= "bye" (gethash "type" (read-json proc)))))
       (ignore-errors (uiop:terminate-process proc)))))
 
+(defun check-dump (binary root)
+  "Check that a dump op stops the running evaluation and saves the image as an executable that
+starts as the worker with its definitions, REPL package and values, contexts and Slynk, and
+that a dump which cannot be saved is reported before the image exits."
+  (let ((proc (start-worker binary root)))
+    (unwind-protect
+         (progn
+           (assert (string= "ready" (gethash "type" (read-json proc))))
+           (send-json proc `(("id" . 1) ("op" . "dump")
+                             ("path" . ,(format nil "~aabsent/image.dump" (namestring root)))))
+           (assert (plusp (length (gethash "error" (read-frame-of-type proc "dump")))))
+           (assert (= 1 (uiop:wait-process proc))))
+      (ignore-errors (uiop:terminate-process proc))))
+  (let* ((state (namestring (ensure-directories-exist (merge-pathnames "state/" root))))
+         (port-file (merge-pathnames "slynk-port" state))
+         (dump (format nil "~aimage.dump" state))
+         (proc (start-worker binary root "--state-dir" state)))
+    (unwind-protect
+         (progn
+           (assert (string= "ready" (gethash "type" (read-json proc))))
+           (assert (gethash "ok" (eval-code proc 1 "(defparameter *kept* 41) (in-package :cl-user) (values 7 8)")))
+           (send-json proc '(("id" . 2) ("op" . "set-context") ("session" . "s1")
+                             ("context" . "((:ROLE :USER :CONTENT \"kept\"))")))
+           (assert (eql 2 (gethash "id" (read-frame-of-type proc "context"))))
+           (send-json proc '(("id" . 3) ("op" . "eval") ("code" . "(loop (sleep 0.05))")))
+           (delete-file port-file)
+           (send-json proc `(("id" . 4) ("op" . "dump") ("path" . ,dump)))
+           (assert (zerop (uiop:wait-process proc)))
+           (assert (probe-file dump)))
+      (ignore-errors (uiop:terminate-process proc))))
+  (let* ((state (namestring (merge-pathnames "state/" root)))
+         (proc (start-worker (format nil "~aimage.dump" state) root "--state-dir" state)))
+    (unwind-protect
+         (progn
+           (let ((ready (read-json proc)))
+             (assert (string= "ready" (gethash "type" ready)))
+             (assert (string= "COMMON-LISP-USER" (gethash "package" ready))))
+           (assert (equal '("(41 7 (7 8))")
+                          (gethash "values" (eval-code proc 1 "(list cl-ag-user::*kept* * /)"))))
+           (send-json proc '(("id" . 2) ("op" . "get-context") ("session" . "s1")))
+           (assert (search "kept" (gethash "context" (read-frame-of-type proc "context"))))
+           (let ((port (parse-integer (uiop:read-file-string (merge-pathnames "slynk-port" state)))))
+             (assert (search "(:ok \"42 " (slynk-eval port "(1+ cl-ag-user::*kept*)"))))
+           (send-json proc '(("id" . 3) ("op" . "quit")))
+           (assert (string= "bye" (gethash "type" (read-json proc)))))
+      (ignore-errors (uiop:terminate-process proc)))))
+
 (let* ((argv (uiop:command-line-arguments))
        (binary (or (first (last argv))
                    (error "Usage: ciel --no-userinit tests/cl-ag-worker.lisp /path/to/cl-ag"))))
@@ -445,4 +492,6 @@ image as the NDJSON protocol, and that a second close of a Slynk channel is harm
     (run-tests binary root))
   (with-scratch-directory (root)
     (check-slynk binary root))
-  (format t "PASS: cl-ag --worker protocol, helper, protected-path, interrupt, truncation, usage, structured-tool, context, controller-call and Slynk regression checks.~%"))
+  (with-scratch-directory (root)
+    (check-dump binary root))
+  (format t "PASS: cl-ag --worker protocol, helper, protected-path, interrupt, truncation, usage, structured-tool, context, controller-call, Slynk and dump regression checks.~%"))

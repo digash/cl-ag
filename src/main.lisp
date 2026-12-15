@@ -41,6 +41,7 @@
           do (cond
                ((string= arg "--acp") (setf (getf opts :mode) :acp))
                ((string= arg "--controller") (setf (getf opts :mode) :controller))
+               ((string= arg "--kill") (setf (getf opts :mode) :kill))
                ((string= arg "--worker") (setf (getf opts :mode) :worker))
                ((string= arg "--self-test")
                 (unless (eq (getf opts :mode) :worker)
@@ -58,18 +59,22 @@
 
 (defun print-usage ()
   "Print cl-ag CLI usage summary."
-  (format t "Usage: cl-ag [--acp | --controller | --worker | --self-test | -p PROMPT] [OPTIONS]~%~
+  (format t "Usage: cl-ag [--acp | --controller | --kill | --worker | --self-test | -p PROMPT] [OPTIONS]~%~
 Options:~%~
   --acp                  Speak ACP over stdio (for agent-shell), relayed to the project's~%~
                          controller, which this starts with its Lisp image when none runs~%~
   --controller           Run the project's controller and image until killed (started by --acp)~%~
+  --kill                 Dump the project's image, then stop it and its controller~%~
   --worker               Run the SBCL evaluator worker (normally inside its Guix container)~%~
   --self-test            Run offline self-test suite and exit~%~
   -p, --prompt TEXT      Run one prompt non-interactively and print the answer~%~
   --model ID             Select model (default: ~a)~%~
   --effort LEVEL         Select reasoning effort (default: ~a)~%~
   --cwd DIR              Set working directory, which is also the project~%~
-  --resume ID            Resume saved session ID~%"
+  --resume ID            Resume saved session ID~%~
+Examples:~%~
+  cl-ag --acp --cwd ~~/src/project~%~
+  cl-ag --kill --cwd ~~/src/project~%"
           *default-model* *default-reasoning-effort*))
 
 (defun run-cli-repl (session)
@@ -157,6 +162,16 @@ Options:~%~
       (:acp
        (run-relay (getf opts :cwd))
        (sb-ext:exit :code 0))
+      (:kill
+       (let ((reply (kill-controller (getf opts :cwd))))
+         (format t "~a~%"
+                 (cond ((null reply) "No controller runs for this project.")
+                       ((json-get reply "result" "dumped")
+                        "Dumped the image, then stopped it and its controller.")
+                       (t (format nil "Stopped the image and its controller without a dump: ~a"
+                                  (or (json-get reply "result" "reason")
+                                      (json-get reply "error" "message"))))))
+         (sb-ext:exit :code (if reply 0 1))))
       (:controller
        (fs:load-policy)
        (setf *mcp-manager* (load-mcp-config))

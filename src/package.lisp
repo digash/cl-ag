@@ -58,7 +58,8 @@ traversal, parallel regex search, Linux /proc introspection, and protected-path 
            #:*contexts*
            #:context
            #:host-exit
-           #:mcp-call-tool)
+           #:mcp-call-tool
+           #:dump-image)
   (:documentation "Persistent NDJSON SBCL evaluator worker, sandboxed by its Guix container's mounts and namespaces."))
 
 (defpackage #:cl-ag-user
@@ -66,7 +67,8 @@ traversal, parallel regex search, Linux /proc introspection, and protected-path 
   (:import-from #:access #:access #:accesses)
   (:import-from #:metabang.bind #:bind)
   (:import-from #:trivial-do #:dohash #:doalist #:dolist*)
-  (:import-from #:cl-ag-worker #:*session-id* #:*contexts* #:context #:host-exit #:mcp-call-tool)
+  (:import-from #:cl-ag-worker #:*session-id* #:*contexts* #:context #:host-exit #:mcp-call-tool
+                #:dump-image)
   (:local-nicknames (#:posix #:sb-posix)
                     (#:fs #:uiop)
                     (#:pu #:pathname-utils)
@@ -182,6 +184,7 @@ and short package-local nicknames for all preloaded Guix Common Lisp libraries."
            #:worker-client
            #:worker-eval
            #:worker-close
+           #:worker-dump
            #:tool-spec
            #:default-tools
            #:tool-schemas
@@ -199,6 +202,7 @@ and short package-local nicknames for all preloaded Guix Common Lisp libraries."
            #:run-acp-server
            #:start-controller
            #:run-relay
+           #:kill-controller
            #:run-self-test
            #:main)
   (:documentation "Pure Common Lisp coding agent with Jaz-inspired hooks,

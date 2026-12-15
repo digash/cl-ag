@@ -18,6 +18,9 @@
   '("/proc" "/sys" "/dev" "/tmp" "/bin/sh" "/etc/passwd" "/etc/group")
   "Paths the guix container supplies itself; exposing the host's copy over them fails.")
 
+(defparameter *dump-idle-seconds* 600
+  "Seconds without a request, after one, before the controller dumps the idle image.")
+
 (defclass worker-client ()
   ((cwd :initarg :cwd :initform nil :accessor worker-cwd)
    (request-fn :initarg :request-fn :initform nil :reader worker-request-fn)
@@ -25,12 +28,18 @@
    (mask-dir :initform nil :accessor worker-mask-dir)
    (next-id :initform 0 :accessor worker-next-id)
    (pending :initform (make-hash-table) :reader worker-pending)
-   (lock :initform (bt:make-lock "cl-ag-worker") :reader worker-lock))
+   (lock :initform (bt:make-lock "cl-ag-worker") :reader worker-lock)
+   (dump-lock :initform (bt:make-lock "cl-ag-worker-dump") :reader worker-dump-lock)
+   (active-at :initform 0 :accessor worker-active-at)
+   (dump-due :initform nil :accessor worker-dump-due))
   (:documentation "Manages the project's one secret-free SBCL image running `cl-ag --worker
---stdio` under `guix shell --container --network --nesting`, speaking NDJSON over its standard
-streams. Requests from every session run concurrently: a reader thread hands each reply to the
-request with its id and serves the image's calls to the controller. PENDING maps request ids to
-(REPLY . PROCESS). REQUEST-FN, when set, answers each request frame in place of an image."))
+--stdio`, or its dump, under `guix shell --container --network --nesting`, speaking NDJSON over
+its standard streams. Requests from every session run concurrently: a reader thread hands each
+reply to the request with its id and serves the image's calls to the controller. PENDING maps
+request ids to (REPLY . PROCESS). DUMP-LOCK is held while the image dumps, so no request is sent
+then. ACTIVE-AT is the universal time of the last request sent or finished, and DUMP-DUE is true
+after a request since the last dump. REQUEST-FN, when set, answers each request frame in place
+of an image."))
 
 (defun ensure-worker-client (&optional cwd)
   "Return the active *WORKER-CLIENT*, initializing one thread-safely if needed."
@@ -92,11 +101,16 @@ the container paths themselves left out."
         when (and mode (posix:s-isreg mode) (string= name ".env"))
           collect path))
 
-(defun worker-container-command (cwd state-dir &key mask-dir load-path)
-  "Build (VALUES PROGRAM ARGS) launching cl-ag --worker under `guix shell --container --network
---nesting`. Exposes the whole file system read-only (ROOT-EXPOSES), shares CWD and STATE-DIR
-writable and preserves the environment. With MASK-DIR (holding an empty `file`), masks the
-project's .env files. .git/hooks and .git/config are mounted read-only."
+(defun worker-dump-path (state-dir)
+  "Return the path of the image dump in STATE-DIR."
+  (format nil "~a/image.dump" state-dir))
+
+(defun worker-container-command (cwd state-dir &key mask-dir load-path dump)
+  "Build (VALUES PROGRAM ARGS) launching cl-ag --worker, or the executable DUMP in its place,
+under `guix shell --container --network --nesting`. Exposes the whole file system read-only
+(ROOT-EXPOSES), shares CWD and STATE-DIR writable and preserves the environment. With MASK-DIR
+(holding an empty `file`), masks the project's .env files. .git/hooks and .git/config are
+mounted read-only."
   (let ((resolved-cwd (fs:realpath-resolve cwd))
         (guix-dir (or load-path (uiop:getenvp "CL_AG_GUIX_LOAD_PATH"))))
     (flet ((expose (source target)
@@ -118,7 +132,8 @@ project's .env files. .git/hooks and .git/config are mounted read-only."
         (when mask-dir
           (loop for path in (project-env-files resolved-cwd)
                 collect (expose (format nil "~a/file" mask-dir) path)))
-        (list "--" "cl-ag" "--worker" "--stdio" "--cwd" resolved-cwd "--state-dir" state-dir))))))
+        (list "--" (or dump "cl-ag") "--worker" "--stdio" "--cwd" resolved-cwd
+              "--state-dir" state-dir))))))
 
 (defun make-private-temp-dir (prefix)
   "Create a private mode-0700 directory under /tmp with PREFIX and return its path."
@@ -217,9 +232,43 @@ Returns (VALUES DECODED STATUS) where STATUS is :OK, :TIMEOUT, or :CANCELLED."
       (ignore-errors (posix:rmdir mask))
       (setf (worker-mask-dir client) nil))))
 
+(defun start-image (client cwd state-dir &optional dump)
+  "Start CLIENT's image for project CWD, from the executable DUMP when given, and wait for it to
+be ready. Returns :OK, with its reader thread started, or the failure status after stopping it."
+  (let ((log (format nil "~a/worker.log" state-dir))
+        (mask-dir (setf (worker-mask-dir client) (make-mask-dir))))
+    (multiple-value-bind (program args)
+        (worker-container-command cwd state-dir :mask-dir mask-dir :dump dump)
+      (let ((new-proc (sb-ext:run-program
+                       program args
+                       :search t
+                       :directory (uiop:ensure-directory-pathname cwd)
+                       :environment (worker-container-environment state-dir)
+                       :external-format '(:utf-8 :replacement #\?)
+                       :input :stream
+                       :output :stream
+                       :error log
+                       :if-error-exists :supersede
+                       :wait nil))
+            (deadline (+ (get-internal-real-time)
+                         (* 300 internal-time-units-per-second))))
+        (setf (worker-process client) new-proc)
+        (multiple-value-bind (ready status)
+            (handler-case (worker-read-json new-proc :deadline deadline)
+              (cl-ag-error () (values nil :eof)))
+          (cond ((and (eq status :ok) (equal (gethash "type" ready) "ready"))
+                 (bt:make-thread (lambda () (worker-read-loop client new-proc))
+                                 :name "cl-ag-worker-reader")
+                 :ok)
+                (t
+                 (worker-kill-process-unlocked client)
+                 (if (eq status :ok) :not-ready status))))))))
+
 (defun ensure-worker-started (client)
   "Start the sandboxed SBCL worker process if not currently alive, cleaning up any dead process.
-Signals CL-AG-ERROR when Guix is unavailable, since the worker has no other sandbox."
+It starts from the project's dump when one exists, and as a fresh image when there is none or
+the dump does not start. Signals CL-AG-ERROR when Guix is unavailable, since the worker has no
+other sandbox."
   (let ((proc (worker-process client)))
     (unless (and proc (sb-ext:process-alive-p proc))
       (when proc
@@ -230,34 +279,19 @@ Signals CL-AG-ERROR when Guix is unavailable, since the worker has no other sand
                :format-arguments (list *guix-daemon-socket*)))
       (let* ((cwd (or (worker-cwd client) (fs:cwd)))
              (state-dir (worker-state-directory cwd))
-             (log (format nil "~a/worker.log" state-dir))
-             (mask-dir (setf (worker-mask-dir client) (make-mask-dir))))
-        (multiple-value-bind (program args)
-            (worker-container-command cwd state-dir :mask-dir mask-dir)
-          (let ((new-proc (sb-ext:run-program
-                           program args
-                           :search t
-                           :directory (uiop:ensure-directory-pathname cwd)
-                           :environment (worker-container-environment state-dir)
-                           :external-format '(:utf-8 :replacement #\?)
-                           :input :stream
-                           :output :stream
-                           :error log
-                           :if-error-exists :supersede
-                           :wait nil))
-                (deadline (+ (get-internal-real-time)
-                             (* 300 internal-time-units-per-second))))
-            (setf (worker-process client) new-proc)
-            (multiple-value-bind (ready status)
-                (handler-case (worker-read-json new-proc :deadline deadline)
-                  (cl-ag-error () (values nil :eof)))
-              (unless (and (eq status :ok) (equal (gethash "type" ready) "ready"))
-                (worker-kill-process-unlocked client)
-                (error 'cl-ag-error
-                       :format-control "Lisp image failed to start (~(~a~)); see ~a."
-                       :format-arguments (list status log))))
-            (bt:make-thread (lambda () (worker-read-loop client new-proc))
-                            :name "cl-ag-worker-reader"))))))
+             (dump (worker-dump-path state-dir)))
+        (unless (and (probe-file dump)
+                     (let ((status (start-image client cwd state-dir dump)))
+                       (or (eq status :ok)
+                           (progn (format *error-output* "The dump ~a did not start (~(~a~)); starting a fresh image.~%"
+                                          dump status)
+                                  (finish-output *error-output*)
+                                  nil))))
+          (let ((status (start-image client cwd state-dir)))
+            (unless (eq status :ok)
+              (error 'cl-ag-error
+                     :format-control "Lisp image failed to start (~(~a~)); see ~a/worker.log."
+                     :format-arguments (list status state-dir))))))))
   (worker-process client))
 
 (defun worker-start (client)
@@ -279,7 +313,12 @@ waiting on it fail."
                            (bt:make-thread
                             (lambda ()
                               (ignore-errors
-                                (worker-write client (image-call-reply frame (worker-cwd client)))))
+                                (worker-write client (image-call-reply frame (worker-cwd client))))
+                              (when (equal (gethash "name" frame) "dump")
+                                (loop until (bt:with-lock-held ((worker-lock client))
+                                              (zerop (hash-table-count (worker-pending client))))
+                                      do (sleep 0.1))
+                                (worker-dump-logged client)))
                             :name "cl-ag-image-call"))
                           ((not (equal (gethash "type" frame) "chunk"))
                            (bt:with-lock-held ((worker-lock client))
@@ -301,6 +340,7 @@ waiting on it fail."
 (defun worker-forget (client id)
   "Stop waiting for the reply to request ID."
   (bt:with-lock-held ((worker-lock client))
+    (setf (worker-active-at client) (get-universal-time))
     (remhash id (worker-pending client))))
 
 (defun worker-await (client id &key deadline check-cancel)
@@ -321,18 +361,21 @@ is then forgotten), :TIMEOUT or :CANCELLED; signals CL-AG-ERROR when the image e
             (t (sleep 0.01))))))
 
 (defun worker-exchange (client request &key deadline check-cancel)
-  "Send REQUEST, a JSON object, to CLIENT's image, starting it when needed, and wait for the
-reply with the id it is given. Returns (VALUES FRAME STATUS ID) as WORKER-AWAIT does. With
-REQUEST-FN set, that function's result is the reply."
+  "Send REQUEST, a JSON object, to CLIENT's image, starting it when needed and waiting while it
+dumps, and wait for the reply with the id it is given. Returns (VALUES FRAME STATUS ID) as
+WORKER-AWAIT does. With REQUEST-FN set, that function's result is the reply."
   (when (worker-request-fn client)
     (return-from worker-exchange (values (funcall (worker-request-fn client) request) :ok nil)))
-  (let ((id (bt:with-lock-held ((worker-lock client))
-              (let ((proc (ensure-worker-started client))
-                    (id (incf (worker-next-id client))))
-                (setf (gethash "id" request) id
-                      (gethash id (worker-pending client)) (cons nil proc))
-                (worker-send-json proc request)
-                id))))
+  (let ((id (bt:with-lock-held ((worker-dump-lock client))
+              (bt:with-lock-held ((worker-lock client))
+                (let ((proc (ensure-worker-started client))
+                      (id (incf (worker-next-id client))))
+                  (setf (gethash "id" request) id
+                        (gethash id (worker-pending client)) (cons nil proc)
+                        (worker-active-at client) (get-universal-time)
+                        (worker-dump-due client) t)
+                  (worker-send-json proc request)
+                  id)))))
     (multiple-value-bind (frame status)
         (worker-await client id :deadline deadline :check-cancel check-cancel)
       (values frame status id))))
@@ -347,6 +390,64 @@ REQUEST-FN set, that function's result is the reply."
           (sleep 0.05))
         (worker-kill-process-unlocked client))))
   t)
+
+(defun worker-dump (client &key (restart t))
+  "Dump CLIENT's running image to image.dump in its state directory, holding DUMP-LOCK so no
+request is sent meanwhile. The image stops Slynk and its evaluation threads, whose requests
+fail, and saves itself, which ends its process; it also ends when the save fails. With RESTART
+the image then starts again, from the dump when one exists. Returns NIL, or the reason no dump
+was written."
+  (bt:with-lock-held ((worker-dump-lock client))
+    (let ((proc nil) (id nil) (path nil))
+      (bt:with-lock-held ((worker-lock client))
+        (setf proc (worker-process client)
+              (worker-dump-due client) nil)
+        (when (and proc (sb-ext:process-alive-p proc))
+          (setf path (worker-dump-path (worker-state-directory (or (worker-cwd client) (fs:cwd))))
+                id (incf (worker-next-id client))
+                (gethash id (worker-pending client)) (cons nil proc))
+          (worker-send-json proc (json-object "op" "dump" "id" id
+                                              "path" (format nil "~a.new" path)))))
+      (if (null id)
+          "The image is not running."
+          (let ((frame (handler-case (worker-await client id)
+                         (cl-ag-error () nil))))
+            (bt:with-lock-held ((worker-lock client))
+              (sb-ext:process-wait proc)
+              (let* ((code (sb-ext:process-exit-code proc))
+                     (new (format nil "~a.new" path))
+                     (saved (and (null frame) (zerop code) (probe-file new))))
+                (when (eq proc (worker-process client))
+                  (worker-kill-process-unlocked client))
+                (when saved
+                  (posix:rename new path))
+                (when restart
+                  (ensure-worker-started client))
+                (cond (frame (gethash "error" frame))
+                      ((not saved)
+                       (format nil "The image exited with code ~d without writing a dump." code))))))))))
+
+(defun worker-dump-logged (client)
+  "Run WORKER-DUMP on CLIENT, writing why it failed, if it did, to standard error."
+  (let ((reason (handler-case (worker-dump client)
+                  (error (condition) (princ-to-string condition)))))
+    (when reason
+      (format *error-output* "Image dump failed: ~a~%" reason)
+      (finish-output *error-output*))))
+
+(defun worker-idle-p (client)
+  "Return true when CLIENT's image has had a request since its last dump, none is running, and
+none for *DUMP-IDLE-SECONDS*."
+  (bt:with-lock-held ((worker-lock client))
+    (and (worker-dump-due client)
+         (zerop (hash-table-count (worker-pending client)))
+         (>= (- (get-universal-time) (worker-active-at client)) *dump-idle-seconds*))))
+
+(defun dump-when-idle (client)
+  "Check every 10 seconds, forever, whether CLIENT's image is idle, and dump it when it is."
+  (loop (sleep 10)
+        (when (worker-idle-p client)
+          (worker-dump-logged client))))
 
 (defun format-worker-frame (frame)
   "Format a decoded worker NDJSON result FRAME into (VALUES TEXT OK-P IMAGES DIFF)."
@@ -464,7 +565,8 @@ context that could not be printed or read back."
 (defun image-call-reply (frame cwd)
   "Run the controller function named by the image's call FRAME and return the reply frame.
 host-exit goes through HOST-EXIT, defaulting to CWD, and mcp-call through AUTHORIZED-MCP-CALL;
-both are judged under the shared permission mode with the global *APPROVER*."
+both are judged under the shared permission mode with the global *APPROVER*. dump is answered
+with true; the caller dumps the image after sending the reply."
   (let ((args (gethash "arguments" frame))
         (name (gethash "name" frame))
         (reply (json-object "op" "reply" "id" (gethash "id" frame))))
@@ -486,6 +588,7 @@ both are judged under the shared permission mode with the global *APPROVER*."
                 ((equal name "mcp-call")
                  (authorized-mcp-call (gethash "server" args) (gethash "tool" args)
                                       (gethash "arguments" args) cwd))
+                ((equal name "dump") t)
                 (t (error 'cl-ag-error :format-control "Unknown controller function: ~a"
                                        :format-arguments (list name))))
               (gethash "ok" reply) t)
