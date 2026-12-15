@@ -202,8 +202,15 @@ streams incremental chunks to the controller."))
                   ""))
       "No results."))
 
+(defun file-text (path)
+  "Return the text of existing file PATH, or NIL when it does not exist or cannot be read."
+  (when (probe-file path)
+    (ignore-errors (uiop:read-file-string path))))
+
 (defun dispatch-tool (name arguments)
-  "Call an allowlisted :cl-ag-fs helper with validated JSON data, never reading or evaluating source."
+  "Call an allowlisted :cl-ag-fs helper with validated JSON data, never reading or evaluating source.
+For write and edit, a second value is the plist (:OLD-TEXT :NEW-TEXT) of the file's text before
+and after, OLD-TEXT being NIL for a new file."
   (cond
     ((equal name "read")
      (destructuring-bind (path offset limit image)
@@ -216,20 +223,23 @@ streams incremental chunks to the controller."))
      (destructuring-bind (path content)
          (checked-tool-arguments arguments '(("path" string :required)
                                              ("content" string :required)))
-       (write-file path content)
-       (format nil "Wrote ~a." path)))
+       (let ((old (file-text (check-path path))))
+         (write-file path content)
+         (values (format nil "Wrote ~a." path) (list :old-text old :new-text content)))))
     ((equal name "edit")
      (destructuring-bind (path edits)
          (checked-tool-arguments arguments '(("path" string :required)
                                              ("edits" (and vector (not string)) :required)))
        (when (zerop (length edits))
          (error 'fs-error :format-control "edits must contain at least one replacement."))
-       (edit-file* path
-                   (loop for edit across edits
-                         collect (destructuring-bind (old new)
-                                     (checked-tool-arguments edit '(("oldText" string :required)
-                                                                    ("newText" string :required)))
-                                   (cons old new))))))
+       (let* ((old (file-text (check-path path)))
+              (diff (edit-file* path
+                                (loop for edit across edits
+                                      collect (destructuring-bind (old new)
+                                                  (checked-tool-arguments edit '(("oldText" string :required)
+                                                                                 ("newText" string :required)))
+                                                (cons old new))))))
+         (values diff (list :old-text old :new-text (file-text (getf diff :path)))))))
     ((equal name "ls")
      (destructuring-bind (path hidden limit)
          (checked-tool-arguments arguments '(("path" string ".")
@@ -281,6 +291,7 @@ timeout and result lifecycle, and return the result frame."
   (let ((capture (make-instance 'streaming-capture-stream :request-id id))
         (images nil)
         (diff-text nil)
+        (change nil)
         (values-list nil)
         (ok t)
         (error-text nil)
@@ -320,8 +331,9 @@ timeout and result lifecycle, and return the result frame."
                                        (format-backtrace (dissect:stack))))
                                (return-from run-eval)))))
                       (if tool-call
-                          (setf values-list (list (dispatch-tool (gethash "name" tool-call)
-                                                                (gethash "arguments" tool-call))))
+                          (multiple-value-bind (result file-change)
+                              (dispatch-tool (gethash "name" tool-call) (gethash "arguments" tool-call))
+                            (setf values-list (list result) change file-change))
                           (with-input-from-string (in code)
                             (loop with eof = (gensym "EOF")
                                   for form = (progn (setf phase "reading")
@@ -367,6 +379,8 @@ timeout and result lifecycle, and return the result frame."
         (make-json-object
           "type" "result"
           "id" id
+          "oldText" (or (getf change :old-text) 'null)
+          "newText" (or (getf change :new-text) 'null)
           "ok" (if ok t nil)
           "output" output
           "values" (coerce (mapcar #'format-result-value values-list) 'vector)
