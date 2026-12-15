@@ -109,18 +109,6 @@ when no manager is loaded."
 (defun mcp-rpc (manager server method &key params notification (allow-reinit t))
   "Send one Streamable HTTP JSON-RPC 2.0 request or notification to MCP SERVER.
 Automatically re-initializes and retries once on HTTP 404 when a session id has expired."
-  (let* ((parsed-uri (uri:uri (mcp-server-url server)))
-         (scheme (string-downcase (or (uri:uri-scheme parsed-uri) "")))
-         (host (uri:uri-host parsed-uri)))
-    (unless (fs:internal-host-p host)
-      (error 'policy-denied
-             :format-control "MCP server ~a host ~a is not an approved internal host."
-             :format-arguments (list (mcp-server-name server) host)))
-    (unless (or (string= scheme "https")
-                (and (string= scheme "http") (fs:loopback-host-p host)))
-      (error 'policy-denied
-             :format-control "MCP server ~a must use HTTPS for non-loopback host ~a."
-             :format-arguments (list (mcp-server-name server) host))))
   (let* ((had-session-p (not (null (mcp-server-session-id server))))
          (req-id (unless notification
                    (bt:with-lock-held ((mcp-lock manager))
