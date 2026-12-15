@@ -177,8 +177,8 @@ then restarts from the dump with Slynk on a new port, written to
 =slynk-port=, while cl-ag sessions stay connected to the controller. A dump
 belongs to the build that wrote it: when it does not start, for instance
 after an upgrade, the controller starts a fresh image and the sessions
-saved on disk after each turn remain. =/reset= restarts the image, from the
-dump when one exists.
+saved on disk after each turn remain. =/reset= clears only the running
+session's conversation and its context in the image; the image stays up.
 
 * Sandbox
 
