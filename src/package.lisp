@@ -13,6 +13,7 @@
            #:eval-interrupted
            #:*default-policy-json*
            #:load-policy
+           #:stop-lparallel-kernel
            #:check-path
            #:protected-path-p
            #:resolve-path
