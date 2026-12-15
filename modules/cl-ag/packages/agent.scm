@@ -110,8 +110,9 @@
     (home-page "https://github.com/digash/cl-ag")
     (synopsis "Common Lisp coding agent with a native ACP server")
     (description "CL-AG provides an interactive coding assistant and an Agent
-Client Protocol server.  It uses supervised file and command tools, an isolated
-SBCL evaluator, and streaming model responses.")
+Client Protocol server.  It uses structured file tools and an isolated SBCL
+evaluator, runs host programs through a judged host exit, and streams model
+responses.")
     (license license:bsd-3)))
 
 (define-public cl-ag (make-cl-ag))

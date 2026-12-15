@@ -20,11 +20,6 @@
   '("sh" "bash" "dash" "zsh" "ksh" "mksh" "ash" "rbash" "fish" "csh" "tcsh")
   "Shell interpreters the host exit never runs.")
 
-(defparameter *wrapper-programs*
-  '("env" "busybox" "toybox" "nice" "nohup" "setsid" "timeout" "stdbuf" "time" "xargs"
-    "sudo" "doas" "chroot" "unshare" "nsenter" "flock" "ionice" "taskset" "guix")
-  "Programs that run another program named in their arguments.")
-
 (defparameter *http-data-flags*
   '("-d" "--data" "--data-raw" "--data-binary" "--data-urlencode" "--data-ascii"
     "--json" "-F" "--form" "--form-string" "-T" "--upload-file" "--post-file" "--post-data")
@@ -35,20 +30,9 @@
   (let ((slash (position #\/ program :from-end t)))
     (if slash (subseq program (1+ slash)) program)))
 
-(defun command-programs (argv)
-  "Return the basenames of the programs ARGV may run: its program and, when that is a wrapper,
-every whitespace-separated word of its arguments."
-  (let ((base (program-basename (first argv))))
-    (if (member base *wrapper-programs* :test #'string=)
-        (cons base (loop for arg in (rest argv)
-                         append (mapcar #'program-basename
-                                        (remove "" (re:split "\\s+" arg) :test #'string=))))
-        (list base))))
-
 (defun shell-command-p (argv)
-  "Return true when ARGV runs a shell interpreter, directly or through a wrapper such as env or busybox."
-  (some (lambda (name) (member name *shell-programs* :test #'string=))
-        (command-programs argv)))
+  "Return true when ARGV's program, by basename, is a shell interpreter."
+  (member (program-basename (first argv)) *shell-programs* :test #'string=))
 
 (defun flag-matches-any-p (arg flags)
   "Return true when command-line ARG equals or carries a value attached to one of FLAGS."
@@ -102,7 +86,7 @@ every whitespace-separated word of its arguments."
 (defun fixed-deny-reason (argv &optional cwd)
   "Return the Data Handling reason ARGV run in CWD is denied outright, or NIL when the fixed
 denies (pass, network copy programs, paste services, HTTP uploads, protected paths) allow it."
-  (let ((programs (command-programs argv))
+  (let ((program (program-basename (first argv)))
         (joined (format nil "~{~a~^ ~}" argv)))
     (cond
       ((and (stringp cwd) (plusp (length cwd)) (fs:protected-path-p cwd))
@@ -110,12 +94,12 @@ denies (pass, network copy programs, paste services, HTTP uploads, protected pat
       ((some (lambda (arg) (some (lambda (scanner) (re:scan scanner arg)) *protected-command-scanners*))
              argv)
        "Command references a protected credential store or .env file.")
-      ((member "pass" programs :test #'string=)
+      ((string= program "pass")
        "Direct password-store access is blocked by policy.")
       ((or (re:scan *paste-service-scanner* joined)
-           (and (string= (first programs) "gh") (member "gist" argv :test #'string=)))
+           (and (string= program "gh") (member "gist" argv :test #'string=)))
        "Posting to paste services or gists is blocked by Data Handling policy.")
-      ((intersection programs *network-copy-programs* :test #'string=)
+      ((member program *network-copy-programs* :test #'string=)
        "Network copy programs are blocked by Data Handling policy.")
       ((http-sends-data-p argv)
        "HTTP uploads and request bodies are blocked by Data Handling policy."))))

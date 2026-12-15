@@ -61,7 +61,7 @@ for files, =lisp= for evaluation in the Lisp image with a timeout of up to
 86,400 seconds, and =mcp_search= and =mcp_call= for configured MCP servers.
 There is no shell tool. Host programs that need credentials or host state,
 such as =git push=, go through =host-exit=, which takes an argv list and
-refuses shell interpreters, including =env sh= and =busybox sh=. The file
+refuses shell interpreters such as =sh= and =bash=. The file
 tools run in the Lisp image, on the same functions a human calls there.
 
 There are two permission modes and no human approval prompt.
@@ -86,7 +86,7 @@ uses it for every session and for calls forwarded from the image.
 The MCP configuration is the file named by =CL_AG_MCP_PATH=, or else
 =~/.config/cl-ag/mcp.json=. Each server has a =url=, an optional
 =description= and an optional =tokenVariable=. The client speaks
-Streamable HTTP only, and plain HTTP only to a loopback host. A server with
+Streamable HTTP only, and calls any configured server. A server with
 a =tokenVariable= is sent the value of that environment variable as its
 bearer token, and no other server is sent it. The variable is removed from
 the image's environment and from host programs', so only the controller
@@ -128,7 +128,8 @@ The first =cl-ag --acp= for a project starts its controller, =cl-ag
 output to the controller over the Unix socket =controller.sock= in the
 project's state directory. The project is the directory given by =--cwd=,
 by default the working directory. Running =cl-ag --acp= by hand starts the
-image the same way. The controller and the image stay up when the last
+image the same way. The terminal REPL (=cl-ag=) and =cl-ag -p= are clients of
+the same controller, speaking ACP to it over the socket. The controller and the image stay up when the last
 client disconnects, until =cl-ag --kill= dumps the image and stops it and
 its controller; it takes =--cwd= like =--acp=. The controller logs to
 =controller.log= in the state directory.
@@ -177,8 +178,8 @@ then restarts from the dump with Slynk on a new port, written to
 =slynk-port=, while cl-ag sessions stay connected to the controller. A dump
 belongs to the build that wrote it: when it does not start, for instance
 after an upgrade, the controller starts a fresh image and the sessions
-saved on disk after each turn remain. =/reset= restarts the image, from the
-dump when one exists.
+saved on disk after each turn remain. =/reset= clears only the running
+session's conversation and its context in the image; the image stays up.
 
 * Sandbox
 
@@ -190,8 +191,10 @@ and sees the whole store read-only, and Guix works inside it. Without
 - Writable: the project directory, a per-project state directory under
   =$XDG_STATE_HOME/cl-ag/projects/= (default =~/.local/state=) and a
   private =/tmp=. Spilled output goes to the state directory's =spill=, and
-  =XDG_CACHE_HOME= points at its =cache=, so the image has its own ASDF
-  compile cache. Guix's own cache inside the image is there too.
+  ASDF compiles into its =cache=, since =~/.cache/common-lisp= is
+  read-only. Also writable is what =--nesting= shares: =~/.cache/guix= and
+  the user's profile and inferior GC-root directories under
+  =/var/guix/profiles/per-user/=, shared again after the read-only exposes.
 - Read-only: the whole host file system, exposed entry by entry from =/=.
   Only the paths the container supplies itself are the container's own:
   =/proc=, =/sys=, =/dev=, =/tmp=, =/bin/sh=, =/etc/passwd= and
@@ -200,7 +203,8 @@ and sees the whole store read-only, and Guix works inside it. Without
   present when the image starts are masked with an empty file.
 
 The environment is preserved inside the container with credentials
-scrubbed, and the home directory is empty. Mounts and namespaces are the
+scrubbed, and the home directory is visible read-only with the rest of the
+file system. Mounts and namespaces are the
 only boundary: Lisp in the image may run programs and open sockets, while
 the file tools still refuse protected paths. Startup errors go to
 =worker.log= in the state directory. During local development,

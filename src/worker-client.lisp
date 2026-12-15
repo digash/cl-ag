@@ -74,6 +74,20 @@ subdirectories with mode 0700. It lives under XDG_STATE_HOME or ~/.local/state."
     (dolist (sub '("" "/spill" "/cache") dir)
       (fs:mkdir (concatenate 'string dir sub) :mode #o700))))
 
+(defun nesting-shares ()
+  "Return the directories `guix shell --nesting` shares writable, computed as Guix's
+nesting-mappings does: its cache directory and the user's profile and inferior GC-root
+directories. ROOT-EXPOSES mounts their parents read-only over them, so the container command
+shares them again after the exposes."
+  (let ((profiles (format nil "~a/profiles/per-user/~a"
+                          (or (uiop:getenvp "GUIX_STATE_DIRECTORY") "/var/guix")
+                          (or (uiop:getenvp "USER") (uiop:getenvp "LOGNAME")
+                              (posix:passwd-name (posix:getpwuid (posix:getuid)))))))
+    (list (format nil "~a/guix" (or (uiop:getenvp "XDG_CACHE_HOME")
+                                    (format nil "~a/.cache" (posix:getenv "HOME"))))
+          (format nil "~a/profiles" profiles)
+          (format nil "~a/inferiors" profiles))))
+
 (defun root-exposes ()
   "Return the host paths exposed read-only so the image sees the whole file system: each entry
 of /, with a directory holding one of *GUIX-CONTAINER-PATHS* replaced by its own entries, and
@@ -108,7 +122,8 @@ the container paths themselves left out."
 (defun worker-container-command (cwd state-dir &key mask-dir load-path dump)
   "Build (VALUES PROGRAM ARGS) launching cl-ag --worker, or the executable DUMP in its place,
 under `guix shell --container --network --nesting`. Exposes the whole file system read-only
-(ROOT-EXPOSES), shares CWD and STATE-DIR writable and preserves the environment. With MASK-DIR
+(ROOT-EXPOSES), shares again after them what --nesting shares writable (NESTING-SHARES), shares
+CWD and STATE-DIR writable and preserves the environment. With MASK-DIR
 (holding an empty `file`), masks the project's .env files. .git/hooks and .git/config are
 mounted read-only."
   (let ((resolved-cwd (fs:realpath-resolve cwd))
@@ -123,6 +138,7 @@ mounted read-only."
         (when guix-dir (list (format nil "--load-path=~a" guix-dir)))
         (list "cl-ag" "--preserve=^")
         (loop for path in (root-exposes) collect (expose path path))
+        (loop for dir in (nesting-shares) collect (format nil "--share=~a=~a" dir dir))
         (list (format nil "--share=~a=~a" resolved-cwd resolved-cwd)
               (format nil "--share=~a=~a" state-dir state-dir))
         (loop for sub in '(".git/hooks" ".git/config")
@@ -159,13 +175,10 @@ mounted read-only."
 
 (defun worker-container-environment (state-dir)
   "Return the scrubbed host environment for `guix shell`, with TMPDIR set to STATE-DIR's spill
-directory and XDG_CACHE_HOME to its cache directory, so the image keeps its own ASDF cache."
-  (list* (format nil "TMPDIR=~a/spill" state-dir)
-         (format nil "XDG_CACHE_HOME=~a/cache" state-dir)
-         (remove-if (lambda (e)
-                      (or (uiop:string-prefix-p "TMPDIR=" e)
-                          (uiop:string-prefix-p "XDG_CACHE_HOME=" e)))
-                    (scrubbed-child-environment))))
+directory."
+  (cons (format nil "TMPDIR=~a/spill" state-dir)
+        (remove-if (lambda (e) (uiop:string-prefix-p "TMPDIR=" e))
+                   (scrubbed-child-environment))))
 
 
 (defun worker-send-json (proc object)
@@ -228,7 +241,6 @@ Returns (VALUES DECODED STATUS) where STATUS is :OK, :TIMEOUT, or :CANCELLED."
   (let ((mask (worker-mask-dir client)))
     (when mask
       (ignore-errors (posix:unlink (format nil "~a/file" mask)))
-      (ignore-errors (posix:rmdir (format nil "~a/dir" mask)))
       (ignore-errors (posix:rmdir mask))
       (setf (worker-mask-dir client) nil))))
 
@@ -450,7 +462,8 @@ none for *DUMP-IDLE-SECONDS*."
           (worker-dump-logged client))))
 
 (defun format-worker-frame (frame)
-  "Format a decoded worker NDJSON result FRAME into (VALUES TEXT OK-P IMAGES DIFF)."
+  "Format a decoded worker NDJSON result FRAME into (VALUES TEXT OK-P IMAGES DIFF CHANGE), where
+CHANGE is the plist (:OLD-TEXT :NEW-TEXT) a write or edit tool reported, or NIL."
   (let ((ok (not (null (gethash "ok" frame))))
         (output (or (gethash "output" frame) ""))
         (diff (or (gethash "diff" frame) ""))
@@ -481,7 +494,11 @@ none for *DUMP-IDLE-SECONDS*."
                     (loop for img across images-vec
                           collect (list :mime-type (gethash "mimeType" img)
                                         :data (gethash "data" img))))))
-      (values (format nil "~{~a~^~%~}" (nreverse parts)) ok images diff))))
+      (values (format nil "~{~a~^~%~}" (nreverse parts)) ok images diff
+              (let ((new (gethash "newText" frame))
+                    (old (gethash "oldText" frame)))
+                (when (stringp new)
+                  (list :old-text (and (stringp old) old) :new-text new)))))))
 
 (defun worker-run (client request timeout)
   "Run eval or tool REQUEST in CLIENT's image and return (VALUES TEXT OK-P IMAGES DIFF). With a
@@ -513,20 +530,17 @@ evaluation and leaves the image running."
                                    timeout)
                            nil nil ""))))))))
 
-(defun worker-eval (client code &key (timeout 60) reset session)
+(defun worker-eval (client code &key (timeout 60) session)
   "Evaluate Common Lisp CODE in CLIENT's image with *SESSION-ID* bound to SESSION there.
-TIMEOUT is capped at *MAX-EVAL-TIMEOUT* seconds; RESET restarts the image first.
-Returns (VALUES TEXT OK-P IMAGES DIFF)."
+TIMEOUT is capped at *MAX-EVAL-TIMEOUT* seconds. Returns (VALUES TEXT OK-P IMAGES DIFF)."
   (setf timeout (min timeout *max-eval-timeout*))
-  (when reset
-    (worker-close client))
   (worker-run client
               (json-object "op" "eval" "code" code "timeout" timeout "session" session)
               timeout))
 
 (defun worker-tool (client name arguments)
   "Run structured file tool NAME with JSON ARGUMENTS through DISPATCH-TOOL in CLIENT's image.
-Returns (VALUES TEXT OK-P IMAGES DIFF)."
+Returns (VALUES TEXT OK-P IMAGES DIFF CHANGE) as FORMAT-WORKER-FRAME does."
   (worker-run client (json-object "op" "tool" "name" name "arguments" arguments) nil))
 
 (defun worker-context-request (client request)

@@ -8,7 +8,7 @@
   (assert (fixed-deny-reason '("cat" "~/.ssh/id_rsa")))
   (assert (fixed-deny-reason '("curl" "-sd" "secret=1" "https://example.com/")))
   (assert (null (fixed-deny-reason '("git" "commit" "-m" "msg"))))
-  (assert (shell-command-p '("env" "sh" "-c" "true")))
+  (assert (shell-command-p '("/bin/sh" "-c" "true")))
   (let ((*permission-mode* "auto"))
     (assert (judge-host-request '("git" "commit" "-m" "msg") "/tmp"
                                 :approver (make-instance 'mock-approver

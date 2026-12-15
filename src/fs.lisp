@@ -12,7 +12,8 @@
   (:documentation "Signaled when an evaluation is cancelled or exceeds its timeout."))
 
 (defvar *bypass-guards* nil
-  "Dynamic internal escape hatch used solely by the worker for its own temp files.")
+  "When true, CHECK-PATH skips the protected-path check. cl-ag binds it around its own
+internal files (policy, sessions, state directory, spills); the file tools never do.")
 
 (defvar *default-policy-json*
   "{\"protectedPaths\":[\"(^|/)\\\\.env(\\\\.|$)\",\"(^|/)\\\\.git(/|$)\",\"(^|/)\\\\.ssh(/|$)\",\"(^|/)\\\\.gnupg(/|$)\",\"(^|/)\\\\.aws(/|$)\",\"(^|/)\\\\.password-store(/|$)\",\"^/proc/[^/]+/(environ|mem|maps|pagemap|fd(/|$))\"]}"
@@ -20,9 +21,6 @@
 
 (defparameter *max-image-bytes* (* 20 1024 1024)
   "Maximum image file size in bytes accepted by READ-IMAGE.")
-
-(defvar *internal-host-scanner* nil
-  "Compiled cl-ppcre scanner matching approved internal hostnames.")
 
 (defvar *protected-path-scanners* nil
   "List of compiled cl-ppcre scanners matching protected file paths.")
@@ -40,18 +38,15 @@
   "Serializes lazy creation of the lparallel worker kernel.")
 
 (defun load-policy (&optional path)
-  "Load protected-path and internal-host policy from PATH, CL_AG_POLICY_PATH, or *DEFAULT-POLICY-JSON*."
+  "Load the protected-path policy from PATH, CL_AG_POLICY_PATH, or *DEFAULT-POLICY-JSON*."
   (let* ((*bypass-guards* t)
          (source (or path (posix:getenv "CL_AG_POLICY_PATH")))
          (text (if (and source (probe-file source))
                    (uiop:read-file-string source)
                    *default-policy-json*))
          (data (json:parse text))
-         (host-rx (gethash "internalHostRegex" data))
          (paths (gethash "protectedPaths" data)))
-    (setf *internal-host-scanner*
-          (and host-rx (re:create-scanner host-rx :case-insensitive-mode t))
-          *protected-path-scanners*
+    (setf *protected-path-scanners*
           (loop for pattern across paths
                 collect (re:create-scanner pattern)))
     t))
@@ -60,34 +55,6 @@
   "Initialize policy scanners lazily on first check."
   (unless *protected-path-scanners*
     (load-policy)))
-
-(defun ipv4-loopback-p (name)
-  "Return true when NAME is a dotted-decimal IPv4 literal in 127.0.0.0/8."
-  (let ((parts (uiop:split-string name :separator ".")))
-    (and (= (length parts) 4)
-         (every (lambda (part)
-                  (and (plusp (length part))
-                       (<= (length part) 3)
-                       (every #'digit-char-p part)
-                       (let ((n (parse-integer part)))
-                         (<= 0 n 255))))
-                parts)
-         (= (parse-integer (first parts)) 127))))
-
-(defun loopback-host-p (host)
-  "Return true when HOST names a loopback host (localhost, ::1, or 127.0.0.0/8)."
-  (let ((name (string-right-trim '(#\.) (string-downcase (or host "")))))
-    (or (string= name "localhost")
-        (string= name "::1")
-        (string= name "[::1]")
-        (ipv4-loopback-p name))))
-
-(defun internal-host-p (host)
-  "Return true when HOST is loopback or matches the approved internal host policy."
-  (ensure-policy)
-  (let ((name (string-right-trim '(#\.) (string-downcase (or host "")))))
-    (or (loopback-host-p name)
-        (and *internal-host-scanner* (not (null (re:scan *internal-host-scanner* name)))))))
 
 (defun cwd ()
   "Return the current working directory as a string."
