@@ -2,9 +2,10 @@
 
 * Status
 
-Design agreed on 2026-12-14 and implemented on =main= the same day, apart
-from step 1 of [[*Order of work][Order of work]], the baseline, which was
-not recorded. Choices the design leaves open are listed under
+Design agreed on 2026-12-14 and implemented on =main= the same day. The
+baseline of step 1 of [[*Order of work][Order of work]] was recorded
+afterwards against the pre-redesign commit and compared with the new
+harness in =baseline.org=. Choices the design leaves open are listed under
 [[*Implementation choices][Implementation choices]]; what still rests on
 reading source is under [[*Not verified][Not verified]].
 
