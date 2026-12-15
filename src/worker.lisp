@@ -553,12 +553,15 @@ halts."
       (call-next-method))))
 
 (defun stop-other-threads ()
-  "Terminate and join every thread but the current one: Slynk's, the evaluations' and any they
-started."
-  (let ((threads (remove sb-thread:*current-thread* (sb-thread:list-all-threads))))
-    (mapc #'sb-thread:terminate-thread threads)
-    (dolist (thread threads)
-      (sb-thread:join-thread thread :default nil))))
+  "Stop the lparallel kernel and terminate and join every thread but the current one: Slynk's,
+the evaluations' and any they started."
+  (loop repeat 5
+        do (stop-lparallel-kernel)
+           (let ((threads (remove sb-thread:*current-thread* (sb-thread:list-all-threads))))
+             (unless threads (return))
+             (mapc #'sb-thread:terminate-thread threads)
+             (dolist (thread threads)
+               (sb-thread:join-thread thread :default nil)))))
 
 (defun reset-slynk ()
   "Close the sockets of Slynk's servers and connections, whose threads are stopped, and forget
