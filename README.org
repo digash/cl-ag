@@ -202,7 +202,8 @@ and sees the whole store read-only, and Guix works inside it. Without
   present when the image starts are masked with an empty file.
 
 The environment is preserved inside the container with credentials
-scrubbed, and the home directory is empty. Mounts and namespaces are the
+scrubbed, and the home directory is visible read-only with the rest of the
+file system. Mounts and namespaces are the
 only boundary: Lisp in the image may run programs and open sockets, while
 the file tools still refuse protected paths. Startup errors go to
 =worker.log= in the state directory. During local development,

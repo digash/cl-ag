@@ -12,7 +12,8 @@
   (:documentation "Signaled when an evaluation is cancelled or exceeds its timeout."))
 
 (defvar *bypass-guards* nil
-  "Dynamic internal escape hatch used solely by the worker for its own temp files.")
+  "When true, CHECK-PATH skips the protected-path check. cl-ag binds it around its own
+internal files (policy, sessions, state directory, spills); the file tools never do.")
 
 (defvar *default-policy-json*
   "{\"protectedPaths\":[\"(^|/)\\\\.env(\\\\.|$)\",\"(^|/)\\\\.git(/|$)\",\"(^|/)\\\\.ssh(/|$)\",\"(^|/)\\\\.gnupg(/|$)\",\"(^|/)\\\\.aws(/|$)\",\"(^|/)\\\\.password-store(/|$)\",\"^/proc/[^/]+/(environ|mem|maps|pagemap|fd(/|$))\"]}"
