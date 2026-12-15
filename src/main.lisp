@@ -67,7 +67,8 @@ Options:~%~
   --kill                 Dump the project's image, then stop it and its controller~%~
   --worker               Run the SBCL evaluator worker (normally inside its Guix container)~%~
   --self-test            Run offline self-test suite and exit~%~
-  -p, --prompt TEXT      Run one prompt non-interactively and print the answer~%~
+  -p, --prompt TEXT      Run one prompt non-interactively and print the answer; like the~%~
+                         terminal REPL (no mode), a client of the project's controller~%~
   --model ID             Select model (default: ~a)~%~
   --effort LEVEL         Select reasoning effort (default: ~a)~%~
   --cwd DIR              Set working directory, which is also the project~%~
@@ -77,71 +78,83 @@ Examples:~%~
   cl-ag --kill --cwd ~~/src/project~%"
           *default-model* *default-reasoning-effort*))
 
-(defun run-cli-repl (session)
-  "Run an interactive terminal REPL loop for SESSION."
-  (format t "cl-ag (~a, effort=~a, mode=~a, cwd=~a). Type /quit to exit.~%"
-          (session-model session) (session-reasoning-effort session)
-          *permission-mode* (session-cwd session))
+(defun cli-send (stream id method params)
+  "Write a JSON-RPC 2.0 line calling METHOD with PARAMS to STREAM: a request when ID is non-NIL,
+otherwise a notification."
+  (write-line (json:stringify (if id
+                                  (json-object "jsonrpc" "2.0" "id" id "method" method "params" params)
+                                  (json-object "jsonrpc" "2.0" "method" method "params" params)))
+              stream)
+  (finish-output stream))
+
+(defun cli-request (stream id method params)
+  "Send request ID calling METHOD with PARAMS over STREAM and return its reply, printing the
+agent message text and tool call titles of the session updates that arrive first. Ctrl-C sends
+session/cancel for the session named in PARAMS."
+  (cli-send stream id method params)
   (loop
-    (format t "~%λ> ")
-    (finish-output)
-    (let ((line (read-line *standard-input* nil :eof)))
-      (when (or (eq line :eof) (string= (string-trim '(#\Space #\Tab) line) "/quit"))
-        (return))
-      (let ((trimmed (string-trim '(#\Space #\Tab) line)))
-        (when (plusp (length trimmed))
-          (cond
-            ((or (string= trimmed "/mode") (uiop:string-prefix-p "/mode " trimmed))
-             (let ((mode (string-trim '(#\Space #\Tab) (subseq trimmed 5))))
-               (if (or (zerop (length mode)) (member mode *permission-modes* :test #'string=))
-                   (format t "Mode: ~a~%" (if (plusp (length mode)) (set-permission-mode mode) *permission-mode*))
-                   (format t "Unsupported mode ~a. Choose one of: ~{~a~^, ~}.~%" mode *permission-modes*))))
-            ((uiop:string-prefix-p "/model " trimmed)
-             (setf (session-model session) (string-trim '(#\Space #\Tab) (subseq trimmed 7)))
-             (format t "Model: ~a~%" (session-model session)))
-            ((uiop:string-prefix-p "/effort " trimmed)
-             (let ((effort (string-downcase (string-trim '(#\Space #\Tab) (subseq trimmed 8)))))
-               (if (valid-reasoning-effort-p effort)
-                   (progn
-                     (setf (session-reasoning-effort session) effort)
-                     (format t "Effort: ~a~%" effort))
-                   (format t "Unsupported effort ~a. Choose one of: ~{~a~^, ~}.~%"
-                           effort (mapcar #'first *reasoning-effort-levels*)))))
-            ((or (string= trimmed "/compact")
-                 (uiop:string-prefix-p "/compact " trimmed))
-             (let ((instructions (if (> (length trimmed) 8)
-                                     (string-trim '(#\Space #\Tab) (subseq trimmed 8))
-                                     nil)))
-               (handler-case
-                   (multiple-value-bind (compacted info)
-                       (compact-session session :instructions instructions)
-                     (format t "~a~%" (if compacted (format nil "Compacted: ~a" info) info)))
-                 (error (c)
-                   (format *error-output* "~%Compaction error: ~a~%" c)))))
-            ((or (string= trimmed "/autocompact")
-                 (uiop:string-prefix-p "/autocompact " trimmed))
-             (let ((arg (if (> (length trimmed) 12) (subseq trimmed 12) "")))
-               (format t "Autocompact: ~a~%"
-                       (if (apply-autocompact-setting session arg) "on" "off"))))
-            ((or (string= trimmed "/usage")
-                 (uiop:string-prefix-p "/usage " trimmed))
-             (let ((arg (string-downcase
-                         (string-trim '(#\Space #\Tab)
-                                      (if (> (length trimmed) 6) (subseq trimmed 6) "")))))
-               (format t "~a~%" (if (string= arg "all")
-                                    (format-aggregate-usage session)
-                                    (format-session-usage session)))))
-            (t
-             (record-user-request (session-cwd session) trimmed)
-             (handler-case
-                 (progn
-                   (invoke (expand-skill-prompt trimmed (session-cwd session))
-                           :session session
-                           :on-text-delta (lambda (d) (write-string d) (finish-output)))
-                   (terpri)
-                   (ignore-errors (session-save session)))
-               (error (c)
-                 (format *error-output* "~%Error: ~a~%" c))))))))))
+    (let ((frame (handler-case (json:parse (or (read-line stream nil)
+                                                (error 'cl-ag-error
+                                                       :format-control "The controller closed the connection.")))
+                   (sb-sys:interactive-interrupt ()
+                     (cli-send stream nil "session/cancel"
+                               (json-object "sessionId" (gethash "sessionId" params)))
+                     nil))))
+      (when frame
+        (let ((update (json-get frame "params" "update")))
+          (cond ((eql id (gethash "id" frame))
+                 (return frame))
+                ((equal "agent_message_chunk" (json-get update "sessionUpdate"))
+                 (write-string (or (json-get update "content" "text") ""))
+                 (finish-output))
+                ((and (equal "tool_call" (json-get update "sessionUpdate"))
+                      (not (equal "think" (json-get update "kind"))))
+                 (format t "~&[~a]~%" (json-get update "title"))
+                 (finish-output))))))))
+
+(defun run-cli-client (opts)
+  "Run the terminal REPL, or the one prompt of -p, per parsed OPTS as an ACP client of the
+project's controller, starting the controller when none runs. Returns true unless the session
+could not be opened."
+  (let* ((cwd (fs:realpath-resolve (getf opts :cwd)))
+         (socket (open-controller cwd))
+         (stream (socket-stream socket))
+         (ids 0))
+    (flet ((call (method &rest params)
+             (let ((reply (cli-request stream (incf ids) method (apply #'json-object params))))
+               (when (gethash "error" reply)
+                 (format *error-output* "~&Error: ~a~%" (json-get reply "error" "message")))
+               (gethash "result" reply))))
+      (unwind-protect
+           (progn
+             (call "initialize" "protocolVersion" 1)
+             (let ((sid (json-get (if (getf opts :resume)
+                                      (call "session/resume" "sessionId" (getf opts :resume) "cwd" cwd)
+                                      (call "session/new" "cwd" cwd))
+                                  "sessionId")))
+               (when sid
+                 (unless (getf opts :resume)
+                   (call "session/set_model" "sessionId" sid "modelId" (getf opts :model))
+                   (call "session/set_config_option" "sessionId" sid
+                         "configId" "thought_level" "value" (getf opts :effort)))
+                 (flet ((prompt (text)
+                          (call "session/prompt" "sessionId" sid
+                                "prompt" (vector (json-object "type" "text" "text" text)))
+                          (fresh-line)))
+                   (if (eq (getf opts :mode) :oneshot)
+                       (prompt (getf opts :prompt))
+                       (progn
+                         (format t "cl-ag (session ~a, cwd=~a). Type /quit to exit, /help for commands.~%"
+                                 sid cwd)
+                         (loop
+                           (format t "~%λ> ")
+                           (finish-output)
+                           (let ((line (string-trim '(#\Space #\Tab) (or (read-line *standard-input* nil) "/quit"))))
+                             (cond ((string= line "/quit") (return))
+                                   ((plusp (length line)) (prompt line))))))))
+                 t)))
+        (ignore-errors (close stream))
+        (ignore-errors (sb-bsd-sockets:socket-close socket))))))
 
 (defun main ()
   "Main executable entrypoint for cl-ag."
@@ -180,23 +193,4 @@ Examples:~%~
            (bt:join-thread thread)))
        (sb-ext:exit :code 0))
       ((:oneshot :repl)
-       (fs:load-policy)
-       (let* ((*mcp-manager* (load-mcp-config))
-              (session (if (getf opts :resume)
-                           (session-load (getf opts :resume))
-                           (make-session :cwd (getf opts :cwd)
-                                         :model (getf opts :model)
-                                         :reasoning-effort (getf opts :effort)))))
-         (unwind-protect
-              (if (eq (getf opts :mode) :oneshot)
-                  (progn
-                    (record-user-request (session-cwd session) (getf opts :prompt))
-                    (invoke (getf opts :prompt)
-                            :session session
-                            :on-text-delta (lambda (d) (write-string d) (finish-output)))
-                    (terpri)
-                    (ignore-errors (session-save session)))
-                  (run-cli-repl session))
-           (when *worker-client*
-             (worker-close *worker-client*)))
-         (sb-ext:exit :code 0))))))
+       (sb-ext:exit :code (if (run-cli-client opts) 0 1))))))

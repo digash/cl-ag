@@ -1265,22 +1265,27 @@ it. Returns the decoded JSON-RPC reply, or NIL when no controller answers."
           do (write-line line to)
              (finish-output to))))
 
+(defun open-controller (cwd)
+  "Return a socket connected to the controller of the project at CWD, first starting the
+controller when none answers."
+  (let* ((project (fs:realpath-resolve cwd))
+         (state (worker-state-directory project)))
+    (or (connect-controller state)
+        (progn
+          (launch-controller project state)
+          (loop repeat 600
+                do (sleep 0.1)
+                   (let ((socket (connect-controller state)))
+                     (when socket (return socket)))))
+        (error 'cl-ag-error
+               :format-control "The controller for ~a did not start; see ~a/controller.log."
+               :format-arguments (list project state)))))
+
 (defun run-relay (cwd &key (input *standard-input*) (output *standard-output*))
   "Relay ACP lines between INPUT and OUTPUT and the controller of the project at CWD, first
 starting the controller when none answers. Returns when either side closes; the controller and
 its image stay up."
-  (let* ((project (fs:realpath-resolve cwd))
-         (state (worker-state-directory project))
-         (socket (or (connect-controller state)
-                     (progn
-                       (launch-controller project state)
-                       (loop repeat 600
-                             do (sleep 0.1)
-                                (let ((socket (connect-controller state)))
-                                  (when socket (return socket)))))
-                     (error 'cl-ag-error
-                            :format-control "The controller for ~a did not start; see ~a/controller.log."
-                            :format-arguments (list project state))))
+  (let* ((socket (open-controller cwd))
          (stream (socket-stream socket)))
     (unwind-protect
          (progn
