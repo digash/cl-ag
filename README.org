@@ -90,9 +90,13 @@ output to the controller over the Unix socket =controller.sock= in the
 project's state directory. The project is the directory given by =--cwd=,
 by default the working directory. Running =cl-ag --acp= by hand starts the
 image the same way. The controller and the image stay up when the last
-client disconnects; there is no command to stop them yet, so kill the
-controller process, which takes the image with it. The controller logs to
+client disconnects, until =cl-ag --kill= dumps the image and stops it and
+its controller; it takes =--cwd= like =--acp=. The controller logs to
 =controller.log= in the state directory.
+
+#+begin_src sh
+cl-ag --kill --cwd ~/src/project
+#+end_src
 
 Every session of the project, and Sly, share the one image. In it:
 
@@ -107,12 +111,35 @@ Every session of the project, and Sly, share the one image. In it:
   program, judged under the project's mode as from the =lisp= tool.
 - =(mcp-call-tool server tool arguments)= asks the controller, which holds
   the gateway key, to call an MCP tool, judged as =mcp_call= is.
+- =(dump-image)= asks the controller to dump the image once no request is
+  running, and returns =T= at once.
 
 Evaluation in the image is never judged, and evaluations from different
 sessions run concurrently. After each round of tool calls the controller
 appends a usage line to the newest tool result: the round's number within
 the prompt, context size against the window, the session's tokens and cost,
 and minutes since the prompt began.
+
+* Dumps
+
+The image saves itself with =save-lisp-and-die= to =image.dump= in the
+project's state directory, an executable of about 104 MB, and starts from
+it whenever one exists, under the same sandbox. A dump keeps definitions,
+REPL variables, the package and every context. It happens:
+
+- when the image is idle: a request ran since the last dump, none is
+  running, and none came for 10 minutes;
+- on request, with =(dump-image)= from Sly or the =lisp= tool;
+- on =cl-ag --kill=, which then stops the image instead of restarting it.
+
+To dump, the image stops Slynk and every other thread, evaluations
+included, so requests still running fail and Sly disconnects. The image
+then restarts from the dump with Slynk on a new port, written to
+=slynk-port=, while cl-ag sessions stay connected to the controller. A dump
+belongs to the build that wrote it: when it does not start, for instance
+after an upgrade, the controller starts a fresh image and the sessions
+saved on disk after each turn remain. =/reset= restarts the image, from the
+dump when one exists.
 
 * Sandbox
 
