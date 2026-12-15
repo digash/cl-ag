@@ -75,7 +75,7 @@ in shell. The measured gains may not carry over.
 | Host exit | Exists in both modes; unchecked in bypass |
 | Fixed Data Handling denies | Apply to host programs in auto; absent in bypass |
 | Network | The image shares the host network |
-| Mounts | Writable: the project, a state directory and a private =/tmp=. Read-only: the home directory, the directories named by path variables, =/var/guix/profiles=, =/usr=, =/lib=, =/lib64=, =/etc/ssl= and =/etc/pki= |
+| Mounts | Writable: the project, a state directory and a private =/tmp=. Read-only: the home directory, the directories named by path variables, =/var=, =/usr=, =/lib=, =/lib64=, =/etc/ssl= and =/etc/pki= |
 | Image start | On demand per project, by the first client to open it |
 | Image lifetime | Stays up until explicitly killed |
 | cl-mcp | Stays a standalone service; not embedded |
@@ -214,14 +214,14 @@ shows only the image's processes.
   |--------+-----|
   | the home directory | the user's files, configuration and checkouts |
   | directories named by path variables | where programs and libraries come from: every entry of a variable whose name ends in =PATH= or =DIRS=, and =GUIX_PROFILE= |
-  | =/var/guix/profiles= | the targets of the profile links |
+  | =/var=, whole | Guix's state and profiles, logs and package state; mounted whole so links such as RHEL's =/var/run= -> =../run= keep pointing at the container's own =/run= |
   | =/usr=, =/lib=, =/lib64= | the distribution's programs and libraries on a foreign distribution |
   | =/etc/ssl=, =/etc/pki= | CA certificates |
 
   An entry =stat= refuses, one in the store, one holding a path the
   container supplies itself (=/proc=, =/sys=, =/dev=, =/tmp=, =/bin/sh=,
   =/etc/passwd=, =/etc/group=) or one under another mount is left out. The
-  rest of the host, such as the rest of =/etc=, =/var=, =/boot= and
+  rest of the host, such as the rest of =/etc=, =/boot= and
   =/run/user=, is not visible. The environment is preserved.
 
 Writable mounts are kept to the minimum:
@@ -343,6 +343,10 @@ disconnects.
   and system configuration Guix has built. The store is already world-readable
   on the host; the image adds a network connection to it.
 - *The image can reach every loopback service on the host.*
+- *On Guix System the image can reach the system's sockets under =/var/run=,*
+  such as the system D-Bus and =nscd=, because =/var= is exposed whole and
+  there =/var/run= is a real directory. A read-only mount does not stop a
+  connection. On RHEL =/var/run= links to the container's own =/run=.
 - *A shared image is one trust domain.* Any client can change another's context
   or redefine any function, and evaluations run concurrently. One client
   exhausting the 2 GB heap stops all of them.
