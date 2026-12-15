@@ -132,7 +132,7 @@ Examples:~%~
                                     (format-aggregate-usage session)
                                     (format-session-usage session)))))
             (t
-             (record-user-request (session-cwd session) trimmed)
+             (record-user-request trimmed)
              (handler-case
                  (progn
                    (invoke (expand-skill-prompt trimmed (session-cwd session))
@@ -190,7 +190,7 @@ Examples:~%~
          (unwind-protect
               (if (eq (getf opts :mode) :oneshot)
                   (progn
-                    (record-user-request (session-cwd session) (getf opts :prompt))
+                    (record-user-request (getf opts :prompt))
                     (invoke (getf opts :prompt)
                             :session session
                             :on-text-delta (lambda (d) (write-string d) (finish-output)))
