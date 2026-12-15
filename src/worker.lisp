@@ -3,10 +3,10 @@
 (in-package #:cl-ag-worker)
 
 (defparameter *max-output-bytes* (* 50 1024)
-  "Maximum inline byte count returned per REPL evaluation before spilling to /tmp.")
+  "Maximum inline byte count returned per REPL evaluation before spilling to TMPDIR.")
 
 (defparameter *max-output-lines* 2000
-  "Maximum inline line count returned per REPL evaluation before spilling to /tmp.")
+  "Maximum inline line count returned per REPL evaluation before spilling to TMPDIR.")
 
 (defvar *response-stream* nil
   "NDJSON output stream (FD 4 by default) written to by the worker server.")

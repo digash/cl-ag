@@ -121,6 +121,9 @@ approval, bypass running unchecked, approver request contents, and environment s
                         (assert (not (some (lambda (e) (uiop:string-prefix-p "OPENAI_API_KEY=" e))
                                            captured-env)))
                         (assert (getf res :truncated))
+                        (assert (uiop:string-prefix-p
+                                 (format nil "~a/spill/" (cl-ag::worker-state-directory (cl-ag-fs:cwd)))
+                                 spill))
                         (assert (<= (length (sb-ext:string-to-octets (getf res :output) :external-format :utf-8))
                                     51200))
                         (assert (equal '("session one asks to push" "session two asks to tag")
@@ -1812,6 +1815,7 @@ other, and the image outlives both clients."
       (if old-state (sb-posix:setenv "XDG_STATE_HOME" old-state 1) (sb-posix:unsetenv "XDG_STATE_HOME")))))
 
 (let ((old-models (sb-posix:getenv "CL_AG_MODELS_FILE"))
+      (old-state (sb-posix:getenv "XDG_STATE_HOME"))
       (repo-models (namestring (merge-pathnames "models.json" *load-truename*))))
   (unwind-protect
        (progn
@@ -1822,6 +1826,7 @@ other, and the image outlives both clients."
          (setf cl-ag:*worker-client* (make-instance 'cl-ag:worker-client
                                                     :request-fn #'in-process-image-reply))
          (with-scratch-directory (root)
+           (sb-posix:setenv "XDG_STATE_HOME" (namestring root) 1)
            (check-fixed-denies)
            (check-host-exit-and-modes root)
            (check-security-hardening root)
@@ -1840,6 +1845,9 @@ other, and the image outlives both clients."
            (check-controller-and-relay root)))
     (if old-models
         (sb-posix:setenv "CL_AG_MODELS_FILE" old-models 1)
-        (sb-posix:unsetenv "CL_AG_MODELS_FILE"))))
+        (sb-posix:unsetenv "CL_AG_MODELS_FILE"))
+    (if old-state
+        (sb-posix:setenv "XDG_STATE_HOME" old-state 1)
+        (sb-posix:unsetenv "XDG_STATE_HOME"))))
 
 (format t "PASS: all cl-ag fixed-deny, host-exit, mode, SSE, kernel/hooks, MCP, ACP, image context, image call and controller relay checks.~%")
