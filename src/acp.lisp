@@ -744,7 +744,7 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
                                       active-thought-buf nil
                                       last-thought-title ""
                                       last-thought-emit 0))))
-                       (record-user-request (session-cwd session) prompt-text)
+                       (record-user-request prompt-text)
                        (when (zerop (length (session-title session)))
                          (let ((title (sanitize-session-title prompt-text)))
                            (when (plusp (length title))
@@ -1008,7 +1008,7 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
                               (gethash sid (acp-steering-queues server)))
                         t))))
              (when injected
-               (record-user-request cwd text))
+               (record-user-request text))
              (acp-send-result server id
                               (json-object "outcome"
                                            (if injected "injected" "promptRequired")))))))
