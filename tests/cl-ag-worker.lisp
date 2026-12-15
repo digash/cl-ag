@@ -159,6 +159,8 @@ EVALUATE accepts Lisp source and returns a decoded result frame; ROOT is scratch
                                                    (tool-arguments "oldText" "quoted" "newText" "changed"))))))
       (assert (gethash "ok" result))
       (assert (search "+updated" (gethash "diff" result)))
+      (assert (string= payload (gethash "oldText" result)))
+      (assert (string= (uiop:read-file-string path) (gethash "newText" result)))
       (assert (= #o755 (logand #o777 (sb-posix:stat-mode (sb-posix:stat path))))))
     (let ((before (uiop:read-file-string path))
           (result (funcall call "edit"

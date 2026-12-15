@@ -450,7 +450,8 @@ none for *DUMP-IDLE-SECONDS*."
           (worker-dump-logged client))))
 
 (defun format-worker-frame (frame)
-  "Format a decoded worker NDJSON result FRAME into (VALUES TEXT OK-P IMAGES DIFF)."
+  "Format a decoded worker NDJSON result FRAME into (VALUES TEXT OK-P IMAGES DIFF CHANGE), where
+CHANGE is the plist (:OLD-TEXT :NEW-TEXT) a write or edit tool reported, or NIL."
   (let ((ok (not (null (gethash "ok" frame))))
         (output (or (gethash "output" frame) ""))
         (diff (or (gethash "diff" frame) ""))
@@ -481,7 +482,11 @@ none for *DUMP-IDLE-SECONDS*."
                     (loop for img across images-vec
                           collect (list :mime-type (gethash "mimeType" img)
                                         :data (gethash "data" img))))))
-      (values (format nil "~{~a~^~%~}" (nreverse parts)) ok images diff))))
+      (values (format nil "~{~a~^~%~}" (nreverse parts)) ok images diff
+              (let ((new (gethash "newText" frame))
+                    (old (gethash "oldText" frame)))
+                (when (stringp new)
+                  (list :old-text (and (stringp old) old) :new-text new)))))))
 
 (defun worker-run (client request timeout)
   "Run eval or tool REQUEST in CLIENT's image and return (VALUES TEXT OK-P IMAGES DIFF). With a
@@ -523,7 +528,7 @@ TIMEOUT is capped at *MAX-EVAL-TIMEOUT* seconds. Returns (VALUES TEXT OK-P IMAGE
 
 (defun worker-tool (client name arguments)
   "Run structured file tool NAME with JSON ARGUMENTS through DISPATCH-TOOL in CLIENT's image.
-Returns (VALUES TEXT OK-P IMAGES DIFF)."
+Returns (VALUES TEXT OK-P IMAGES DIFF CHANGE) as FORMAT-WORKER-FRAME does."
   (worker-run client (json-object "op" "tool" "name" name "arguments" arguments) nil))
 
 (defun worker-context-request (client request)
