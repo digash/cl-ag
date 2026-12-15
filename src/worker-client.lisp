@@ -159,13 +159,10 @@ mounted read-only."
 
 (defun worker-container-environment (state-dir)
   "Return the scrubbed host environment for `guix shell`, with TMPDIR set to STATE-DIR's spill
-directory and XDG_CACHE_HOME to its cache directory, so the image keeps its own ASDF cache."
-  (list* (format nil "TMPDIR=~a/spill" state-dir)
-         (format nil "XDG_CACHE_HOME=~a/cache" state-dir)
-         (remove-if (lambda (e)
-                      (or (uiop:string-prefix-p "TMPDIR=" e)
-                          (uiop:string-prefix-p "XDG_CACHE_HOME=" e)))
-                    (scrubbed-child-environment))))
+directory."
+  (cons (format nil "TMPDIR=~a/spill" state-dir)
+        (remove-if (lambda (e) (uiop:string-prefix-p "TMPDIR=" e))
+                   (scrubbed-child-environment))))
 
 
 (defun worker-send-json (proc object)

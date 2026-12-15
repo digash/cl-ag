@@ -1527,7 +1527,7 @@ MCP all-server error isolation, and MCP mutating call authorization."
                                     project))))
     (let ((env (cl-ag::worker-container-environment state)))
       (assert (member (format nil "TMPDIR=~a/spill" state) env :test #'string=))
-      (assert (member (format nil "XDG_CACHE_HOME=~a/cache" state) env :test #'string=))
+      (assert (notany (lambda (e) (uiop:string-prefix-p (format nil "XDG_CACHE_HOME=~a" state) e)) env))
       (assert (= 1 (count-if (lambda (e) (uiop:string-prefix-p "TMPDIR=" e)) env))))
     (let ((old-state (sb-posix:getenv "XDG_STATE_HOME")))
       (unwind-protect

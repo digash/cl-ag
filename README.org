@@ -190,8 +190,8 @@ and sees the whole store read-only, and Guix works inside it. Without
 - Writable: the project directory, a per-project state directory under
   =$XDG_STATE_HOME/cl-ag/projects/= (default =~/.local/state=) and a
   private =/tmp=. Spilled output goes to the state directory's =spill=, and
-  =XDG_CACHE_HOME= points at its =cache=, so the image has its own ASDF
-  compile cache. Guix's own cache inside the image is there too.
+  ASDF compiles into its =cache=, since =~/.cache/common-lisp= is
+  read-only. Guix inside the image uses the shared =~/.cache/guix=.
 - Read-only: the whole host file system, exposed entry by entry from =/=.
   Only the paths the container supplies itself are the container's own:
   =/proc=, =/sys=, =/dev=, =/tmp=, =/bin/sh=, =/etc/passwd= and
