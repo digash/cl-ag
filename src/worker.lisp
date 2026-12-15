@@ -601,8 +601,11 @@ port there), or default FD 3/4 server."
     (when self-test-p
       (run-self-test))
     (load-policy)
-    ;; The saved image keeps the build's ASDF cache location; recompute it from XDG_CACHE_HOME.
+    ;; ~/.cache/common-lisp is read-only here, so ASDF alone compiles into STATE-DIR's cache.
     (uiop:call-image-restore-hook)
+    (when state-dir
+      (setf asdf:*user-cache* (list (format nil "~a/cache/common-lisp/" (string-right-trim "/" state-dir))
+                                    :implementation)))
     (asdf:clear-output-translations)
     (when (and start-cwd (plusp (length start-cwd)))
       (ignore-errors (cd start-cwd)))
