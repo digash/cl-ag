@@ -38,6 +38,9 @@
 (defvar *next-call-id* 0
   "Last id given to a call to the controller.")
 
+(defvar *slynk-channel-close-lock* (bt:make-recursive-lock "cl-ag-slynk-channel-close")
+  "Serializes closing Slynk channels; see the CLOSE-CHANNEL method.")
+
 (defvar *repl-package* nil
   "Persistent *PACKAGE* carried across REPL evaluations.")
 
@@ -519,6 +522,16 @@ parsed JSON result; signals an error when refused."
                          :direction :output :if-exists :supersede)
       (format out "~d~%" port))
     port))
+
+(defmethod slynk::close-channel :around ((channel slynk::channel) &key force)
+  "Close CHANNEL only while it is open. Slynk 1.0.43 closes an mrepl channel twice on a graceful
+Sly disconnect, from the channel's thread after :teardown and from its sentinel with FORCE, and
+the second close signals an error in the sentinel, where Slynk's debugger hook fails and SBCL
+halts."
+  (declare (ignore force))
+  (bt:with-recursive-lock-held (*slynk-channel-close-lock*)
+    (when (slynk::find-channel (slynk::channel-id channel))
+      (call-next-method))))
 
 (defun main ()
   "Entrypoint for cl-ag --worker: --self-test, --stdio, optional --cwd DIR, optional --state-dir
