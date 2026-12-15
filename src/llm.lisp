@@ -432,10 +432,14 @@ Retries only transient failures before any text or thought delta has been emitte
 
 (defmethod llm-complete ((backend anthropic-messages-llm) messages
                          &key system tools on-text-delta on-thought-delta)
-  "Request an Anthropic completion and return text, tool calls and token usage."
+  "Request an Anthropic completion and return text, tool calls and token usage.
+Prefer ANTHROPIC_API_KEY, then claudeAiOauth.accessToken read afresh from
+~/.claude/.credentials.json, then the API key from pass."
   (declare (ignore on-thought-delta))
-  (let ((payload (json-object "model" (llm-model backend) "max_tokens" 8192
-                              "messages" (map 'vector #'anthropic-message messages))))
+  (let* ((api-key (uiop:getenvp "ANTHROPIC_API_KEY"))
+         (token (unless api-key (claude-oauth-token)))
+         (payload (json-object "model" (llm-model backend) "max_tokens" 8192
+                               "messages" (map 'vector #'anthropic-message messages))))
     (when system (setf (gethash "system" payload) system))
     (when tools
       (setf (gethash "tools" payload)
@@ -445,8 +449,11 @@ Retries only transient failures before any text or thought delta has been emitte
                                                "input_schema" (getf tool :parameters))) 'vector)))
     (multiple-value-bind (body status)
         (http-post-json (concatenate 'string (provider-base-url "anthropic") "/messages")
-                        payload :headers (list (cons "anthropic-version" "2023-06-01")
-                                               (cons "x-api-key" (required-api-key "ANTHROPIC_API_KEY"))))
+                        payload :bearer-token token
+                        :headers (list (cons "anthropic-version" "2023-06-01")
+                                       (if token
+                                           (cons "anthropic-beta" "oauth-2025-04-20")
+                                           (cons "x-api-key" (or api-key (required-api-key "ANTHROPIC_API_KEY"))))))
       (unless (= status 200)
         (error 'cl-ag-error :format-control "Anthropic HTTP ~d" :format-arguments (list status)))
       (let* ((response (json:parse body))

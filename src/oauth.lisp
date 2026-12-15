@@ -12,12 +12,28 @@
   "Return the credentials file path, ~/.config/cl-ag/.credentials.json."
   (format nil "~a/.config/cl-ag/.credentials.json" (or (posix:getenv "HOME") "")))
 
-(defun read-credentials ()
-  "Return the parsed credentials file, or an empty object when it does not exist."
-  (let ((path (mcp-credentials-path)))
-    (if (probe-file path)
-        (json:parse (uiop:read-file-string path))
-        (json-object))))
+(defun read-credentials (&optional (path (mcp-credentials-path)))
+  "Return the parsed credentials at PATH, or an empty object when it does not exist.
+PATH defaults to cl-ag's own credentials file."
+  (if (probe-file path)
+      (json:parse (uiop:read-file-string path))
+      (json-object)))
+
+(defun claude-oauth-token ()
+  "Read claudeAiOauth.accessToken from ~/.claude/.credentials.json, or return NIL.
+Reread the file on every call without modifying or refreshing it. Malformed or
+unreadable credentials signal an error that never includes credential contents."
+  (handler-case
+      (let* ((data (read-credentials
+                    (merge-pathnames ".claude/.credentials.json" (user-homedir-pathname))))
+             (token (json-get data "claudeAiOauth" "accessToken")))
+        (check-type data hash-table)
+        (when token
+          (check-type token string)
+          (when (plusp (length token)) token)))
+    (error ()
+      (error 'cl-ag-error
+             :format-control "Cannot read Claude OAuth credentials from ~~/.claude/.credentials.json."))))
 
 (defun write-credentials (data)
   "Write DATA as the credentials file: a mode-0600 temporary file in the same directory,

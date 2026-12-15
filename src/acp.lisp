@@ -150,8 +150,8 @@ over stdio or a controller socket connection."))
                         "description" "Show detailed token and context usage for this session or all sessions."
                         "input" (json-object "hint" "optional: all"))
            (json-object "name" "mcp"
-                        "description" "List MCP servers and their login state, or log in to one with OAuth."
-                        "input" (json-object "hint" "optional: login NAME"))
+                        "description" "List MCP servers and their login state, or log in with OAuth."
+                        "input" (json-object "hint" "optional: login NAME|all"))
            (json-object "name" "login"
                         "description" "Sign in with ChatGPT to use the OpenAI models on your ChatGPT plan."
                         "input" (json-object "hint" "openai"))
@@ -698,37 +698,57 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
        (let* ((manager (or *mcp-manager* (setf *mcp-manager* (load-mcp-config))))
               (words (remove "" (uiop:split-string (subseq trimmed 4) :separator '(#\Space #\Tab))
                              :test #'string=))
+              (servers (sort (loop for each being the hash-values of (mcp-servers manager)
+                                   collect each)
+                             #'string< :key #'mcp-server-name))
               (name (second words))
               (target (and (= 2 (length words)) (string= (first words) "login")
                            (gethash name (mcp-servers manager)))))
-         (flet ((say (text)
-                  "Send TEXT to the session as an agent message."
-                  (acp-send-update server (session-id session)
-                                   (json-object "sessionUpdate" "agent_message_chunk"
-                                                "content" (json-object "type" "text" "text" text)))))
+         (labels ((say (text)
+                    "Send TEXT to the session as an agent message."
+                    (acp-send-update server (session-id session)
+                                     (json-object "sessionUpdate" "agent_message_chunk"
+                                                  "content" (json-object "type" "text" "text" text))))
+                  (login-one (entry)
+                    "Log in to MCP server ENTRY with OAuth and report progress."
+                    (let ((entry-name (mcp-server-name entry)))
+                      (handler-case
+                          (progn
+                            (mcp-oauth-login entry
+                                             :on-url (lambda (url)
+                                                       (say (format nil "Log in to ~a in the browser. If it does not open, visit:~%~a~%"
+                                                                    entry-name url))
+                                                       (open-in-browser url)))
+                            (say (format nil "Logged in to ~a.~%" entry-name)))
+                        (error (condition)
+                          (say (format nil "Login to ~a failed: ~a~%" entry-name condition)))))))
            (cond
              ((null words)
-              (say (format nil "~:[No MCP servers are configured.~;MCP servers:~%~:*~{- ~a (~a): ~a~%~}Log in with /mcp login NAME.~]"
-                           (loop for each in (sort (loop for each being the hash-values of (mcp-servers manager)
-                                                         collect each)
-                                                   #'string< :key #'mcp-server-name)
+              (say (format nil "~:[No MCP servers are configured.~;MCP servers:~%~:*~{- ~a (~a): ~a~%~}Log in with /mcp login NAME or /mcp login all.~]"
+                           (loop for each in servers
                                  append (list (mcp-server-name each) (mcp-server-url each)
                                               (mcp-oauth-state each))))))
              (target
-              (handler-case
-                  (progn
-                    (mcp-oauth-login target
-                                     :on-url (lambda (url)
-                                               (say (format nil "Log in to ~a in the browser. If it does not open, visit:~%~a~%"
-                                                            name url))
-                                               (open-in-browser url)))
-                    (say (format nil "Logged in to ~a." name)))
-                (error (condition)
-                  (say (format nil "Login to ~a failed: ~a" name condition)))))
+              (login-one target))
+             ((equal words '("login" "all"))
+              (let ((pending (remove-if (lambda (each) (string= "logged in" (mcp-oauth-state each)))
+                                        servers)))
+                (cond
+                  ((null servers)
+                   (say "No MCP servers are configured."))
+                  ((null pending)
+                   (say "All MCP servers are already logged in."))
+                  (t
+                   (dolist (each pending)
+                     (if (and (string= "access token expired, refresh token stored"
+                                       (mcp-oauth-state each))
+                              (ignore-errors (mcp-oauth-access-token each)))
+                         (say (format nil "Refreshed login for ~a.~%" (mcp-server-name each)))
+                         (login-one each)))))))
              ((and (= 2 (length words)) (string= (first words) "login"))
               (say (format nil "Unknown MCP server: ~a." name)))
              (t
-              (say "Usage: /mcp, or /mcp login NAME."))))
+              (say "Usage: /mcp, /mcp login NAME, or /mcp login all."))))
          t))
       ((or (string= trimmed "/login") (uiop:string-prefix-p "/login " trimmed)
            (string= trimmed "/logout") (uiop:string-prefix-p "/logout " trimmed))
@@ -759,7 +779,7 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
        (acp-send-update server (session-id session)
                         (json-object "sessionUpdate" "agent_message_chunk"
                                      "content" (json-object "type" "text"
-                                                            "text" "Commands: /mode [auto|bypassPermissions], /model <id>, /effort <level>, /compact [instructions], /autocompact [on|off|toggle], /skill:<name>, /usage [all], /mcp [login NAME], /login openai, /logout openai, /status, /reset, /help")))
+                                                            "text" "Commands: /mode [auto|bypassPermissions], /model <id>, /effort <level>, /compact [instructions], /autocompact [on|off|toggle], /skill:<name>, /usage [all], /mcp [login NAME|all], /login openai, /logout openai, /status, /reset, /help")))
        t)
       (t nil))))
 
