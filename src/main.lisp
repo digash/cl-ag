@@ -178,7 +178,9 @@ could not be opened."
 
 (defun main ()
   "Main executable entrypoint for cl-ag."
-  (setf *default-reasoning-effort* (or (uiop:getenvp "CL_AG_REASONING_EFFORT") "medium")
+  (setf *default-reasoning-effort* (or (uiop:getenvp "CL_AG_REASONING_EFFORT")
+                                       *default-reasoning-effort*
+                                       "medium")
         *default-model* (or (uiop:getenvp "CL_AG_MODEL")
                             (and *gateway-name* *default-model*)
                             (getf (first (load-model-specs)) :id)))
