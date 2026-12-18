@@ -170,13 +170,14 @@ signalling POLICY-DENIED otherwise, and return the MCP result."
                        "timeout" (schema-prop "integer" "Timeout sec (default 60)." "minimum" 1 "maximum" 86400))
                  '("code"))
     :handler (lambda (args)
-               (let ((client (ensure-worker-client (or *session-cwd* (fs:cwd)))))
+               (let* ((code (gethash "code" args))
+                      (client (ensure-worker-client (or *session-cwd* (fs:cwd)))))
                  (multiple-value-bind (text ok images diff)
                      (worker-eval client
-                                  (gethash "code" args)
+                                  code
                                   :timeout (or (gethash "timeout" args) 60)
                                   :session *session-id*)
-                   (list :ok ok :text text :images images :diff diff)))))
+                   (list :ok ok :text text :code code :images images :diff diff)))))
    (make-tool-spec
     :name "mcp_search"
     :kind "search"

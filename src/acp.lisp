@@ -397,7 +397,9 @@ ACP-ACTIVE-TURNS atomically under ACP-STATE-LOCK so later steering gets promptRe
 
 (defun acp-tool-result-content (res)
   "Build the ACP tool_call_update content vector from tool execution result plist RES."
-  (let ((diff-items (and (getf res :ok) (getf res :diff-items))))
+  (let ((diff-items (and (getf res :ok) (getf res :diff-items)))
+        (code (getf res :code))
+        (text (or (getf res :text) "")))
     (if diff-items
         (coerce
          (loop for item in diff-items
@@ -408,11 +410,16 @@ ACP-ACTIVE-TURNS atomically under ACP-STATE-LOCK so later steering gets promptRe
                     (setf (gethash "oldText" obj) (getf item :old-text)))
                collect obj)
          'vector)
-        (vector (json-object
-                 "type" "content"
-                 "content" (json-object
-                            "type" "text"
-                            "text" (or (getf res :text) "")))))))
+        (let ((rendered (if (and (stringp code) (plusp (length code)))
+                            (format nil "```lisp~%~a~%```~@[~%~%~a~]"
+                                    (string-right-trim '(#\Newline #\Return) code)
+                                    (when (plusp (length text)) text))
+                            text)))
+          (vector (json-object
+                   "type" "content"
+                   "content" (json-object
+                              "type" "text"
+                              "text" rendered)))))))
 
 (defun acp-replay-session-history (server session)
   "Replay SESSION's stored conversation turns as session/update notifications for session/load."
