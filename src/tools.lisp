@@ -163,7 +163,7 @@ signalling POLICY-DENIED otherwise, and return the MCP result."
   (list
    (make-tool-spec
     :name "lisp"
-    :kind "other"
+    :kind "lisp"
     :description "Eval Common Lisp in the project's shared SBCL image."
     :parameters (schema-object
                  (list "code" (schema-prop "string" "CL form(s).")
