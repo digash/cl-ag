@@ -887,6 +887,9 @@ size against the window, the session's cumulative tokens and cost, and elapsed m
       (finish-pending))
     (nreverse completed)))
 
+(defvar *isolate-session-from-image* nil
+  "When true, INVOKE does not push or sync conversation context with the shared worker image.")
+
 (defun invoke (task &key session images cwd llm tools hooks
                          return-type return-parser
                          on-text-delta on-thought-delta
@@ -931,17 +934,26 @@ Propagates dynamic scopes, hooks, and recursion depth across nested invocations.
            (loop for iteration from 0
                  do (when (cancelled-p)
                       (error 'agent-aborted :format-control "Turn cancelled."))
-                    (when session
+                    (when (and session (not *isolate-session-from-image*))
                       (setf messages (sync-image-context session messages)))
                     (when (and session (session-autocompact-p session))
                       (let ((threshold (floor (* (model-context-window model-id) 0.85))))
                         (setf (session-messages session) messages)
                         (when (>= (session-context-used-tokens session) threshold)
-                          (multiple-value-bind (compacted)
-                              (ignore-errors (compact-session session :llm active-llm))
-                            (when compacted
-                              (setf messages (session-messages session))
-                              (when on-usage-update (funcall on-usage-update session)))))))
+                          (let ((comp-res (when (and *active-attempt-budget*
+                                                     (fboundp 'enforce-budget-before-dispatch))
+                                            (funcall 'enforce-budget-before-dispatch
+                                                     *active-attempt-budget*
+                                                     :kind :compaction
+                                                     :input-tokens (session-context-used-tokens session)))))
+                            (multiple-value-bind (compacted)
+                                (ignore-errors (compact-session session :llm active-llm))
+                              (when (and comp-res (fboundp 'reconcile-budget))
+                                (funcall 'reconcile-budget *active-attempt-budget* comp-res
+                                         :outcome (if compacted :ok :unknown)))
+                              (when compacted
+                                (setf messages (session-messages session))
+                                (when on-usage-update (funcall on-usage-update session))))))))
                     (let* ((enter-effects (dispatch-hooks :llm-query :enter
                                                           (list :messages messages :model (llm-model active-llm))
                                                           :iteration iteration))
@@ -950,13 +962,35 @@ Propagates dynamic scopes, hooks, and recursion depth across nested invocations.
                                                          (list :messages query-messages)
                                                          :iteration iteration))
                            (supplied-resp (find :supply-result send-effects :key #'hook-effect-kind))
+                           (llm-reservation (when (and (null supplied-resp)
+                                                       *active-attempt-budget*
+                                                       (fboundp 'enforce-budget-before-dispatch))
+                                              (funcall 'enforce-budget-before-dispatch
+                                                       *active-attempt-budget*
+                                                       :kind :llm
+                                                       :input-tokens (estimate-messages-tokens query-messages))))
                            (resp (if supplied-resp
                                      (hook-effect-payload supplied-resp)
-                                     (llm-complete active-llm query-messages
-                                                   :system system
-                                                   :tools schemas
-                                                   :on-text-delta on-text-delta
-                                                   :on-thought-delta on-thought-delta))))
+                                     (let ((completed-p nil))
+                                       (unwind-protect
+                                            (prog1
+                                                (llm-complete active-llm query-messages
+                                                              :system system
+                                                              :tools schemas
+                                                              :on-text-delta on-text-delta
+                                                              :on-thought-delta on-thought-delta)
+                                              (setf completed-p t))
+                                         (when (and (not completed-p) llm-reservation (fboundp 'reconcile-budget))
+                                           (funcall 'reconcile-budget *active-attempt-budget* llm-reservation
+                                                    :outcome :unknown)))))))
+                      (when (and llm-reservation (fboundp 'reconcile-budget))
+                        (funcall 'reconcile-budget *active-attempt-budget* llm-reservation
+                                 :outcome :ok
+                                 :input-tokens (llm-response-input-tokens resp)
+                                 :output-tokens (llm-response-output-tokens resp)
+                                 :cached-tokens (llm-response-cached-tokens resp)
+                                 :actual-usd (when (plusp (llm-response-cost-usd resp))
+                                               (llm-response-cost-usd resp))))
                       (when (cancelled-p)
                         (error 'agent-aborted :format-control "Turn cancelled."))
                       (dolist (eff (dispatch-hooks :llm-query :complete
@@ -977,7 +1011,7 @@ Propagates dynamic scopes, hooks, and recursion depth across nested invocations.
                                                   :content text
                                                   :reasoning reasoning
                                                   :tool-calls calls))))
-                        (when session
+                        (when (and session (not *isolate-session-from-image*))
                           (push-image-context session messages))
                         (if (null calls)
                             (let ((steered (when drain-steering-fn (funcall drain-steering-fn t))))
@@ -1000,6 +1034,9 @@ Propagates dynamic scopes, hooks, and recursion depth across nested invocations.
                               (dolist (call calls)
                                 (when (cancelled-p)
                                   (error 'agent-aborted :format-control "Turn cancelled."))
+                                (when (and *active-attempt-budget*
+                                           (fboundp 'budget-tool-timeout))
+                                  (funcall 'budget-tool-timeout *active-attempt-budget*))
                                 (let* ((cname (tool-call-name call))
                                        (cid (tool-call-id call))
                                        (cargs (tool-call-arguments call))

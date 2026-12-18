@@ -20,6 +20,10 @@
 (defvar *eval-threads* (make-hash-table)
   "Running evaluation threads by request id, interrupted on cancel or timeout.")
 
+(defvar *source-directory* nil
+  "Store directory of the cl-ag sources this image's code was built or last reloaded from, or
+NIL when unknown.")
+
 (defvar *session-id* nil
   "Id of the session whose evaluation is running, so (CONTEXT) finds that session's context.")
 
@@ -591,7 +595,8 @@ threads; the image then restarts from the dump with its state, Slynk on a new po
 (defun main ()
   "Entrypoint for cl-ag --worker and for an image saved by SAVE-IMAGE, whose REPL state it keeps:
 --self-test, --stdio, optional --cwd DIR, optional --state-dir DIR (starts Slynk and writes its
-port there), or default FD 3/4 server."
+port there), or default FD 3/4 server. Requests may hold strings of any length, such as a long
+session's context; one that fails is answered by a protocol-error frame with its id."
   (let* ((args (rest sb-ext:*posix-argv*))
          (stdio-p (member "--stdio" args :test #'string=))
          (self-test-p (member "--self-test" args :test #'string=))
@@ -622,11 +627,14 @@ port there), or default FD 3/4 server."
       (send-frame (make-json-object "type" "ready"
                                     "pid" (posix:getpid)
                                     "package" (package-name *repl-package*)
-                                    "cwd" (cwd)))
+                                    "cwd" (cwd)
+                                    "source" (or *source-directory* 'null)))
       (loop for line = (read-line in nil)
             while line
             when (plusp (length (string-trim '(#\Space #\Tab #\Return) line)))
-              do (handler-case (handle-request (json:parse line))
-                   (error (condition)
-                     (send-frame (make-json-object "type" "protocol-error"
-                                                   "error" (princ-to-string condition)))))))))
+              do (let ((req nil))
+                   (handler-case (handle-request (setf req (json:parse line :max-string-length nil)))
+                     (error (condition)
+                       (send-frame (make-json-object "type" "protocol-error"
+                                                     "id" (and (hash-table-p req) (gethash "id" req))
+                                                     "error" (princ-to-string condition))))))))))

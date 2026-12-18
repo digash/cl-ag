@@ -146,7 +146,8 @@ mount is left out."
   "Build (VALUES PROGRAM ARGS) launching cl-ag --worker, or the executable DUMP in its place,
 under `guix shell --container --network --nesting`. Exposes READ-ONLY-EXPOSES read-only,
 shares again after them what --nesting shares writable (NESTING-SHARES), shares
-CWD and STATE-DIR writable and preserves the environment. With MASK-DIR
+CWD and STATE-DIR writable and preserves the environment. Exposes the controller's cl-ag sources,
+which UPDATE-IMAGE-CODE loads into an image built from others. With MASK-DIR
 (holding an empty `file`), masks the project's .env files. .git/hooks and .git/config are
 mounted read-only."
   (let ((resolved-cwd (fs:realpath-resolve cwd))
@@ -161,6 +162,8 @@ mounted read-only."
         (when guix-dir (list (format nil "--load-path=~a" guix-dir)))
         (list "cl-ag" "--preserve=^")
         (loop for (source . target) in (read-only-exposes) collect (expose source target))
+        (let ((source cl-ag-worker:*source-directory*))
+          (when source (list (expose source source))))
         (loop for dir in (nesting-shares) collect (format nil "--share=~a=~a" dir dir))
         (list (format nil "--share=~a=~a" resolved-cwd resolved-cwd)
               (format nil "--share=~a=~a" state-dir state-dir))
@@ -244,7 +247,7 @@ Returns (VALUES DECODED STATUS) where STATUS is :OK, :TIMEOUT, or :CANCELLED."
   (multiple-value-bind (line status)
       (worker-read-line-bounded (sb-ext:process-output proc) deadline :check-cancel check-cancel)
     (ecase status
-      (:ok (values (json:parse line) :ok))
+      (:ok (values (json:parse line :max-string-length nil) :ok))
       (:eof (error 'cl-ag-error :format-control "Isolated SBCL worker exited unexpectedly."))
       (:timeout (values nil :timeout))
       (:cancelled (values nil :cancelled)))))
@@ -267,9 +270,64 @@ Returns (VALUES DECODED STATUS) where STATUS is :OK, :TIMEOUT, or :CANCELLED."
       (ignore-errors (posix:rmdir mask))
       (setf (worker-mask-dir client) nil))))
 
-(defun start-image (client cwd state-dir &optional dump)
+(defun source-files (source)
+  "Return the cl-ag source files under directory SOURCE in the order its cl-ag.asd loads them."
+  (let ((system (with-open-file (in (format nil "~a/cl-ag.asd" source))
+                  (with-standard-io-syntax
+                    (let ((*read-eval* nil))
+                      (read in))))))
+    (loop for (nil name) in (getf (cddr system) :components)
+          collect (format nil "~a/src/~a.lisp" source name))))
+
+(defun image-code-update-form (source)
+  "Return a form that loads the cl-ag sources under SOURCE into a running image, in cl-ag.asd's
+order with warnings muffled, and records SOURCE as the image's code."
+  `(progn
+     (handler-bind ((warning #'muffle-warning))
+       (dolist (file ',(source-files source))
+         (load file)))
+     (setf (symbol-value (intern "*SOURCE-DIRECTORY*" "CL-AG-WORKER")) ,source)
+     t))
+
+(defun update-image-code (proc state-dir)
+  "Load the controller's cl-ag sources into the ready image PROC, keeping its state, then dump it
+to STATE-DIR's image.dump, which ends PROC, so that its request loop runs the new code too.
+Returns :DUMPED, :KEPT when loading failed and PROC runs on unchanged, or :FAILED when the dump
+failed and PROC has exited; writes why to standard error unless :DUMPED."
+  (let ((dump (worker-dump-path state-dir))
+        (deadline (+ (get-internal-real-time) (* 600 internal-time-units-per-second))))
+    (flet ((give-up (status format-control &rest arguments)
+             "Report FORMAT-CONTROL with ARGUMENTS on standard error and return STATUS."
+             (apply #'format *error-output* format-control arguments)
+             (finish-output *error-output*)
+             status))
+      (worker-send-json proc (json-object "op" "eval" "id" 0
+                                          "code" (with-standard-io-syntax
+                                                   (prin1-to-string
+                                                    (image-code-update-form
+                                                     cl-ag-worker:*source-directory*)))))
+      (let ((result (loop for frame = (handler-case (worker-read-json proc :deadline deadline)
+                                        (cl-ag-error () nil))
+                          while (hash-table-p frame)
+                          when (and (equal "result" (gethash "type" frame)) (eql 0 (gethash "id" frame)))
+                            return frame)))
+        (if (not (and result (gethash "ok" result)))
+            (give-up :kept "Loading ~a into the image failed; it keeps its code: ~a~%"
+                     cl-ag-worker:*source-directory* (and result (gethash "error" result)))
+            (progn
+              (worker-send-json proc (json-object "op" "dump" "id" 0
+                                                  "path" (format nil "~a.new" dump)))
+              (sb-ext:process-wait proc)
+              (if (and (zerop (sb-ext:process-exit-code proc)) (probe-file (format nil "~a.new" dump)))
+                  (progn (posix:rename (format nil "~a.new" dump) dump) :dumped)
+                  (give-up :failed "The image loaded ~a but its dump failed; starting it again.~%"
+                           cl-ag-worker:*source-directory*))))))))
+
+(defun start-image (client cwd state-dir &optional dump (update t))
   "Start CLIENT's image for project CWD, from the executable DUMP when given, and wait for it to
-be ready. Returns :OK, with its reader thread started, or the failure status after stopping it."
+be ready. With UPDATE, an image whose code came from other sources than the controller's gets
+them loaded by UPDATE-IMAGE-CODE and starts again from the dump that writes. Returns :OK, with
+its reader thread started, or the failure status after stopping it."
   (let ((log (format nil "~a/worker.log" state-dir))
         (mask-dir (setf (worker-mask-dir client) (make-mask-dir))))
     (multiple-value-bind (program args)
@@ -292,9 +350,20 @@ be ready. Returns :OK, with its reader thread started, or the failure status aft
             (handler-case (worker-read-json new-proc :deadline deadline)
               (cl-ag-error () (values nil :eof)))
           (cond ((and (eq status :ok) (equal (gethash "type" ready) "ready"))
-                 (bt:make-thread (lambda () (worker-read-loop client new-proc))
-                                 :name "cl-ag-worker-reader")
-                 :ok)
+                 (case (if (and update cl-ag-worker:*source-directory*
+                                (not (equal cl-ag-worker:*source-directory* (gethash "source" ready))))
+                           (update-image-code new-proc state-dir)
+                           :current)
+                   (:dumped
+                    (worker-kill-process-unlocked client)
+                    (start-image client cwd state-dir (worker-dump-path state-dir) nil))
+                   (:failed
+                    (worker-kill-process-unlocked client)
+                    :not-updated)
+                   (t
+                    (bt:make-thread (lambda () (worker-read-loop client new-proc))
+                                    :name "cl-ag-worker-reader")
+                    :ok)))
                 (t
                  (worker-kill-process-unlocked client)
                  (if (eq status :ok) :not-ready status))))))))
@@ -342,7 +411,7 @@ waiting on it fail."
   (unwind-protect
        (loop for line = (ignore-errors (read-line (sb-ext:process-output proc) nil))
              while line
-             do (let ((frame (ignore-errors (json:parse line))))
+             do (let ((frame (ignore-errors (json:parse line :max-string-length nil))))
                   (when (hash-table-p frame)
                     (cond ((equal (gethash "type" frame) "call")
                            (bt:make-thread
@@ -568,11 +637,14 @@ Returns (VALUES TEXT OK-P IMAGES DIFF CHANGE) as FORMAT-WORKER-FRAME does."
 
 (defun worker-context-request (client request)
   "Exchange context REQUEST with CLIENT's image and return the reply frame; signal AGENT-ABORTED
-when the turn is cancelled first."
+when the turn is cancelled first, and CL-AG-ERROR when the image could not handle REQUEST."
   (multiple-value-bind (frame status id) (worker-exchange client request :check-cancel t)
     (unless (eq status :ok)
       (worker-forget client id)
       (error 'agent-aborted :format-control "Turn cancelled."))
+    (when (equal "protocol-error" (gethash "type" frame))
+      (error 'cl-ag-error :format-control "The image could not handle ~a: ~a"
+                          :format-arguments (list (gethash "op" request) (gethash "error" frame))))
     frame))
 
 (defun worker-get-context (client session-id)

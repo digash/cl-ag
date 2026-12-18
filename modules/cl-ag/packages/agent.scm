@@ -34,7 +34,7 @@
       #~(modify-phases %standard-phases
           (delete 'configure)
           (replace 'build
-            (lambda _
+            (lambda* (#:key source #:allow-other-keys)
               (setenv "HOME" "/tmp")
               (invoke "sbcl"
                       "--dynamic-space-size" "2048"
@@ -43,6 +43,9 @@
                       "--eval" "(require :asdf)"
                       "--eval" "(asdf:load-asd (truename \"cl-ag.asd\"))"
                       "--eval" "(asdf:load-system :cl-ag)"
+                      "--eval" (string-append
+                                "(setf cl-ag-worker:*source-directory* (coerce \""
+                                source "\" 'simple-base-string))")
                       #$@(if extension (list "--load" extension) '())
                       "--eval" "(sb-ext:save-lisp-and-die \"cl-ag\"
                                  :executable t :toplevel #'cl-ag:main
@@ -105,6 +108,7 @@
                   sbcl-trivia
                   sbcl-trivial-do
                   sbcl-trivial-gray-streams
+                  sbcl-vivace-graph
                   sbcl-zip
                   openssl))
     (home-page "https://github.com/digash/cl-ag")

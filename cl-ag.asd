@@ -59,7 +59,8 @@
                #:slynk/mrepl
                #:slynk/trace-dialog
                #:slynk/stickers
-               #:slynk/indentation)
+               #:slynk/indentation
+               #:graph-db/rules)
   :pathname "src"
   :components ((:file "package")
                (:file "fs")
@@ -75,5 +76,13 @@
                (:file "worker-client")
                (:file "tools")
                (:file "kernel")
+               (:file "knowledge-contract")
+               (:file "roles")
+               (:file "kb")
+               (:file "kb-rules")
+               (:file "kb-code")
+               (:file "kb-org")
+               (:file "kb-context")
+               (:file "agents")
                (:file "acp")
                (:file "main")))

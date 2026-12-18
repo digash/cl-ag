@@ -245,6 +245,20 @@ REPLY, and return the call frame."
     (send-json proc (append (list (cons "op" "reply") (cons "id" (gethash "id" call))) reply))
     call))
 
+(defun check-large-context-and-refused-request (proc)
+  "Verify that the protocol worker PROC stores and returns a context printed longer than 1 MiB,
+and answers a request it cannot handle with a protocol-error frame carrying that request's id."
+  (let ((printed (format nil "((:ROLE :USER :CONTENT ~s))" (make-string 1200000 :initial-element #\a))))
+    (send-json proc (list (cons "id" 3006) (cons "op" "set-context") (cons "session" "big")
+                          (cons "context" printed)))
+    (assert (eql 3006 (gethash "id" (read-frame-of-type proc "context"))))
+    (send-json proc '(("id" . 3007) ("op" . "get-context") ("session" . "big")))
+    (assert (equal printed (gethash "context" (read-frame-of-type proc "context")))))
+  (send-json proc '(("id" . 3008) ("op" . "set-context") ("session" . "bad") ("context" . "((:ROLE")))
+  (let ((refused (read-frame-of-type proc "protocol-error")))
+    (assert (eql 3008 (gethash "id" refused)))
+    (assert (plusp (length (gethash "error" refused))))))
+
 (defun check-contexts-and-calls (proc)
   "Exercise session contexts, calls forwarded to the controller, and concurrent evaluation
 with per-request interrupts against the protocol worker PROC."
@@ -263,6 +277,7 @@ with per-request interrupts against the protocol worker PROC."
   (assert (gethash "ok" (eval-code proc 3004 "(setf (context \"s2\") (list (make-hash-table))) t")))
   (send-json proc '(("id" . 3005) ("op" . "get-context") ("session" . "s2")))
   (assert (plusp (length (gethash "error" (read-frame-of-type proc "context")))))
+  (check-large-context-and-refused-request proc)
   (send-json proc '(("id" . 3010) ("op" . "eval") ("code" . "(host-exit '(\"git\" \"status\"))")))
   (let ((call (answer-call proc "host-exit"
                            (list (cons "ok" t)

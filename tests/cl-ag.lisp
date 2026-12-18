@@ -205,6 +205,301 @@ data: [DONE]~%~%"))
                (assert (= 40 (cl-ag::llm-response-cached-tokens resp))))))
       (unless old-key (sb-posix:unsetenv "OPENAI_API_KEY")))))
 
+(defparameter *completed-sse*
+  (format nil "event: response.completed~%data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}~%~%data: [DONE]~%~%")
+  "SSE body of a Responses stream that completes without output.")
+
+(defun synthetic-call-id (prefix length)
+  "Return a generated call ID of LENGTH characters that starts with PREFIX, padded with x."
+  (replace (make-string length :initial-element #\x) prefix))
+
+(defun hashed-call-id (text)
+  "Return call_ followed by the first 59 hexadecimal digits of the SHA-256 of TEXT."
+  (format nil "call_~a" (subseq (cl-ag::sha256-hex text) 0 59)))
+
+(defun tool-cycle (ids &key image-index)
+  "Return an assistant message calling read once per ID in IDS, then one distinct result per ID,
+the result at IMAGE-INDEX carrying an image."
+  (cons (list :role :assistant :content "Reading."
+              :tool-calls (loop for id in ids for n from 0
+                                collect (cl-ag::make-tool-call-item
+                                         :id id :name "read"
+                                         :arguments-json (format nil "{\"path\":\"f~d\"}" n))))
+        (loop for id in ids for n from 0
+              collect (list* :role :tool-result :tool-call-id id :ok t
+                             :content (format nil "result ~d for ~a" n (subseq id 0 (min 8 (length id))))
+                             (when (eql n image-index)
+                               (list :images (list (list :mime-type "image/png" :data "iVBORw0KGgo="))))))))
+
+(defun signed-call-ids ()
+  "Return generated IDs for one parallel batch: a short ID, a 64-character ID, a 65-character ID,
+two signed IDs sharing their first 64 characters (the second 19,403 characters long) and a short
+ID equal to the first signed ID's hash candidate."
+  (let* ((stem (synthetic-call-id "call_shared__thought__" 64))
+         (signed (synthetic-call-id (concatenate 'string stem "SIGA") 300)))
+    (list "call_short" (synthetic-call-id "call_64_" 64) (synthetic-call-id "call_65_" 65)
+          signed (synthetic-call-id (concatenate 'string stem "SIGB") 19403)
+          (hashed-call-id signed))))
+
+(defun call-id-limit-gateway (requests)
+  "Return an *HTTP-REQUEST-FN* that pushes each parsed request body onto the car of REQUESTS
+and, like the gateway, answers a GPT request whose call_id exceeds 64 characters with HTTP 400."
+  (lambda (url &key body &allow-other-keys)
+    (declare (ignore url))
+    (let* ((req (json:parse body))
+           (input (gethash "input" req))
+           (index (position-if (lambda (item) (< 64 (length (or (gethash "call_id" item) ""))))
+                               input)))
+      (push req (car requests))
+      (if (and index (uiop:string-prefix-p "gpt-" (gethash "model" req)))
+          (values (make-string-input-stream
+                   (json:stringify
+                    (cl-ag:json-object
+                     "error" (cl-ag:json-object
+                              "message" (format nil "Invalid 'input[~d].call_id': string too long. Expected a string with maximum length 64, but got a string with length ~d instead."
+                                                index (length (gethash "call_id" (aref input index))))
+                              "type" "invalid_request_error"
+                              "param" (format nil "input[~d].call_id" index)
+                              "code" "string_above_max_length"))))
+                  400 nil)
+          (values (make-string-input-stream *completed-sse*) 200 nil)))))
+
+(defun items-of-type (input type)
+  "Return the items of Responses INPUT vector whose type is TYPE."
+  (remove-if-not (lambda (item) (equal type (gethash "type" item))) input))
+
+(defun call-ids-of-type (input type)
+  "Return the call_id of each item of TYPE in Responses INPUT, in order."
+  (map 'list (lambda (item) (gethash "call_id" item)) (items-of-type input type)))
+
+(defun check-paired-call-ids (input count)
+  "Assert that INPUT holds COUNT distinct function_call IDs of at most 64 characters, each
+answered by one function_call_output in the same order, and return the IDs."
+  (let ((calls (call-ids-of-type input "function_call")))
+    (assert (= count (length (remove-duplicates calls :test #'equal))))
+    (assert (equal calls (call-ids-of-type input "function_call_output")))
+    (assert (every (lambda (id) (<= 1 (length id) 64)) calls))
+    calls))
+
+(defun check-responses-call-ids (root)
+  "Verify that a GPT request maps oversized call IDs to distinct, exactly paired 64-character IDs
+while short IDs, item order, Gemini requests and the history itself stay unchanged, across a
+retry, a fork, a resumed session, a repaired interrupted cycle and a second GPT turn."
+  (let* ((ids (signed-call-ids))
+         (history (append (list (list :role :user :content "start"))
+                          (tool-cycle ids :image-index 2)
+                          (list (list :role :user :content "continue"))))
+         (before (prin1-to-string history))
+         (gpt (make-instance 'cl-ag:responses-llm :model "gpt-6.3-astra" :max-retries 1
+                                                  :key-variable "CL_AG_TEST_KEY"))
+         (gemini (make-instance 'cl-ag:responses-llm :model "gemini-4-neon"
+                                                     :key-variable "CL_AG_TEST_KEY"))
+         (requests (list nil))
+         (old-key (sb-posix:getenv "CL_AG_TEST_KEY")))
+    (flet ((send (backend messages)
+             "Complete MESSAGES on BACKEND through the gateway mock and return the input sent."
+             (let ((cl-ag:*http-request-fn* (call-id-limit-gateway requests)))
+               (cl-ag:llm-complete backend messages))
+             (gethash "input" (first (car requests)))))
+      (unwind-protect
+           (progn
+             (sb-posix:setenv "CL_AG_TEST_KEY" "test-token" 1)
+             (assert (equal '(nil nil nil nil)
+                            (mapcar #'cl-ag::responses-call-id-limit
+                                    '("gemini-4-neon" "claude-opus-5-5" "chat-latest" "o3"))))
+             (assert (eql 64 (cl-ag::responses-call-id-limit "gpt-6.3-astra")))
+             (let* ((input (send gpt history))
+                    (calls (check-paired-call-ids input 6))
+                    (caption (aref (gethash "content" (find "user" input :start 9 :test #'equal
+                                                                         :key (lambda (item) (gethash "role" item))))
+                                   0)))
+               (assert (equal (list (first ids) (second ids) (sixth ids))
+                              (list (first calls) (second calls) (sixth calls))))
+               (assert (equal (hashed-call-id (third ids)) (third calls)))
+               (assert (equal (hashed-call-id (format nil "~a~d" (fourth ids) 1)) (fourth calls)))
+               (assert (equal (hashed-call-id (fifth ids)) (fifth calls)))
+               (assert (equal (format nil "Image returned by tool call ~a:" (third calls))
+                              (gethash "text" caption)))
+               (assert (equal '("user" "assistant" "function_call" "function_call" "function_call"
+                                "function_call" "function_call" "function_call"
+                                "function_call_output" "function_call_output" "function_call_output" "user"
+                                "function_call_output" "function_call_output" "function_call_output" "user")
+                              (map 'list (lambda (item) (or (gethash "type" item) (gethash "role" item))) input)))
+               (assert (equal (loop for n below 6 collect (format nil "{\"path\":\"f~d\"}" n))
+                              (map 'list (lambda (item) (gethash "arguments" item))
+                                   (items-of-type input "function_call"))))
+               (assert (equal (loop for id in ids for n from 0
+                                    collect (format nil "result ~d for ~a" n (subseq id 0 8)))
+                              (map 'list (lambda (item) (gethash "output" item))
+                                   (items-of-type input "function_call_output"))))
+               (assert (string= before (prin1-to-string history)))
+               (let ((input (send gemini history)))
+                 (assert (equal ids (call-ids-of-type input "function_call")))
+                 (assert (equal ids (call-ids-of-type input "function_call_output"))))
+               (let ((short (append (list (list :role :user :content "start"))
+                                    (tool-cycle (subseq ids 0 2) :image-index 1))))
+                 (assert (string= (json:stringify (gethash "input" (cl-ag::build-responses-payload gemini short nil nil)))
+                                  (json:stringify (gethash "input" (cl-ag::build-responses-payload gpt short nil nil))))))
+               (let ((next (append history (tool-cycle (list "call_next")))))
+                 (assert (equal (append calls (list "call_next"))
+                                (check-paired-call-ids (send gpt next) 7))))
+               (let ((session (cl-ag:make-session :cwd (namestring root) :model "gpt-6.3-astra")))
+                 (setf (cl-ag::session-messages session) history)
+                 (cl-ag:session-save session)
+                 (let ((loaded (cl-ag::session-messages (cl-ag:session-load (cl-ag::session-id session))))
+                       (forked (cl-ag::session-messages (cl-ag::session-fork session :save nil))))
+                   (assert (equal ids (call-ids-of-type (send gemini loaded) "function_call")))
+                   (assert (equal calls (check-paired-call-ids (send gpt loaded) 6)))
+                   (assert (equal calls (check-paired-call-ids (send gpt forked) 6))))
+                 (cl-ag:session-delete (cl-ag::session-id session)))
+               (let ((repaired (cl-ag::complete-interrupted-tool-results
+                                (append (subseq history 0 5) (list (list :role :user :content "retry"))))))
+                 (assert (equal (subseq calls 0 6) (check-paired-call-ids (send gpt repaired) 6)))))
+             (let ((attempts nil)
+                   (gateway (call-id-limit-gateway requests)))
+               (let ((cl-ag:*http-request-fn*
+                       (lambda (url &rest keys &key body &allow-other-keys)
+                         (push body attempts)
+                         (if (= 1 (length attempts))
+                             (values (make-string-input-stream "{}") 503 nil)
+                             (apply gateway url keys)))))
+                 (cl-ag:llm-complete gpt history))
+               (assert (= 2 (length attempts)))
+               (assert (string= (first attempts) (second attempts)))))
+        (if old-key (sb-posix:setenv "CL_AG_TEST_KEY" old-key 1) (sb-posix:unsetenv "CL_AG_TEST_KEY"))))))
+
+(defun serve-one-response (status body)
+  "Answer one HTTP request on a loopback port with STATUS and JSON BODY from a new thread and
+return (VALUES PORT THREAD)."
+  (let ((listener (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp))
+        (crlf (coerce '(#\Return #\Newline) 'string)))
+    (setf (sb-bsd-sockets:sockopt-reuse-address listener) t)
+    (sb-bsd-sockets:socket-bind listener #(127 0 0 1) 0)
+    (sb-bsd-sockets:socket-listen listener 1)
+    (values
+     (nth-value 1 (sb-bsd-sockets:socket-name listener))
+     (bt:make-thread
+      (lambda ()
+        (unwind-protect
+             (let ((stream (sb-bsd-sockets:socket-make-stream
+                            (sb-bsd-sockets:socket-accept listener)
+                            :input t :output t :element-type 'character
+                            :external-format :latin-1 :buffering :full))
+                   (length 0))
+               (unwind-protect
+                    (progn
+                      (loop for line = (string-right-trim '(#\Return) (read-line stream))
+                            until (zerop (length line))
+                            when (uiop:string-prefix-p "content-length:" (string-downcase line))
+                              do (setf length (parse-integer line :start 15)))
+                      (read-sequence (make-string length) stream)
+                      (format stream "HTTP/1.1 ~d Error~aContent-Type: application/json~aContent-Length: ~d~aConnection: close~a~a~a"
+                              status crlf crlf (length body) crlf crlf crlf body)
+                      (finish-output stream))
+                 (close stream)))
+          (sb-bsd-sockets:socket-close listener)))
+      :name "responses error fixture"))))
+
+(defun check-responses-http-errors ()
+  "Verify that a Responses HTTP error, returned as a stream or signalled by Dexador from a local
+server, is reported by status, model, code, parameter path and lengths without the body or a
+planted secret; that 400 is terminal, 429 and 5xx retry within the limit, and that cancellation
+or an emitted delta prevents a replay."
+  (let* ((secret "planted-secret-7f3a")
+         (body (json:stringify
+                (cl-ag:json-object
+                 "error" (cl-ag:json-object
+                          "message" (format nil "Invalid 'input[4].call_id': string too long. Expected a string with maximum length 64, but got a string with length 65 instead. ~a" secret)
+                          "type" "invalid_request_error"
+                          "param" "input[4].call_id"
+                          "code" "string_above_max_length"))))
+         (expected "Responses HTTP 400 from gpt-6.3-astra: string_above_max_length at input[4].call_id (maximum length 64, got 65).")
+         (history (list (list :role :user :content "hi")))
+         (old-key (sb-posix:getenv "CL_AG_TEST_KEY")))
+    (labels ((backend (&key (retries 2) (base-url "https://gateway.example.test/v1"))
+               "Return a GPT Responses backend reading CL_AG_TEST_KEY with RETRIES."
+               (make-instance 'cl-ag:responses-llm :model "gpt-6.3-astra" :max-retries retries
+                                                   :base-url base-url :key-variable "CL_AG_TEST_KEY"))
+             (failure (thunk)
+               "Return the message of the CL-AG-ERROR THUNK signals, which must not hold the secret."
+               (let ((message (handler-case (progn (funcall thunk) nil)
+                                (cl-ag:cl-ag-error (c) (princ-to-string c)))))
+                 (assert message)
+                 (assert (not (search secret message)))
+                 (assert (not (search "#<" message)))
+                 message))
+             (replies (&rest statuses)
+               "Return an *HTTP-REQUEST-FN* answering each request with the next of STATUSES, BODY
+for an error and a completed stream for 200, and a function returning the streams served."
+               (let ((served nil))
+                 (values (lambda (url &rest keys)
+                           (declare (ignore url keys))
+                           (let* ((status (or (pop statuses) 200))
+                                  (stream (make-string-input-stream
+                                           (if (= status 200) *completed-sse* body))))
+                             (push stream served)
+                             (values stream status nil)))
+                         (lambda () served)))))
+      (unwind-protect
+           (progn
+             (sb-posix:setenv "CL_AG_TEST_KEY" secret 1)
+             (multiple-value-bind (fn served) (replies 400 200)
+               (let ((cl-ag:*http-request-fn* fn))
+                 (assert (equal expected (failure (lambda () (cl-ag:llm-complete (backend) history))))))
+               (assert (= 1 (length (funcall served))))
+               (assert (notany #'open-stream-p (funcall served))))
+             (multiple-value-bind (fn served) (replies 429 503 200)
+               (let ((cl-ag:*http-request-fn* fn))
+                 (cl-ag:llm-complete (backend) history))
+               (assert (= 3 (length (funcall served))))
+               (assert (notany #'open-stream-p (funcall served))))
+             (multiple-value-bind (fn served) (replies 503 503 200)
+               (let ((cl-ag:*http-request-fn* fn))
+                 (assert (uiop:string-prefix-p "Responses HTTP 503 from gpt-6.3-astra"
+                                               (failure (lambda () (cl-ag:llm-complete (backend :retries 1) history))))))
+               (assert (= 2 (length (funcall served)))))
+             (dolist (bad (list "not json" (make-string 70000 :initial-element #\x) ""))
+               (let ((cl-ag:*http-request-fn* (lambda (url &rest keys)
+                                                (declare (ignore url keys))
+                                                (values (make-string-input-stream bad) 400 nil))))
+                 (assert (equal "Responses HTTP 400 from gpt-6.3-astra."
+                                (failure (lambda () (cl-ag:llm-complete (backend) history)))))))
+             (let* ((flag (list nil))
+                    (cl-ag::*cancel-flag* flag)
+                    (attempts 0)
+                    (cl-ag:*http-request-fn* (lambda (url &rest keys)
+                                               (declare (ignore url keys))
+                                               (incf attempts)
+                                               (setf (car flag) t)
+                                               (values (make-string-input-stream body) 503 nil))))
+               (assert (handler-case (progn (cl-ag:llm-complete (backend) history) nil)
+                         (cl-ag:agent-aborted () t)))
+               (assert (= 1 attempts)))
+             (let* ((attempts 0)
+                    (cl-ag:*http-request-fn*
+                      (lambda (url &rest keys)
+                        (declare (ignore url keys))
+                        (incf attempts)
+                        (values (make-string-input-stream
+                                 (format nil "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}~%~%"))
+                                200 nil))))
+               (assert (handler-case
+                           (progn (cl-ag:llm-complete (backend) history
+                                                      :on-text-delta (lambda (delta)
+                                                                       (declare (ignore delta))
+                                                                       (error "Display failed.")))
+                                  nil)
+                         (simple-error () t)))
+               (assert (= 1 attempts)))
+             (multiple-value-bind (port thread) (serve-one-response 400 body)
+               (assert (equal expected
+                              (failure (lambda ()
+                                         (cl-ag:llm-complete
+                                          (backend :retries 0 :base-url (format nil "http://127.0.0.1:~d/v1" port))
+                                          history)))))
+               (bt:join-thread thread)))
+        (if old-key (sb-posix:setenv "CL_AG_TEST_KEY" old-key 1) (sb-posix:unsetenv "CL_AG_TEST_KEY"))))))
+
 (defclass veto-write-hook (cl-ag:hook) ()
   (:documentation "Test hook vetoing write tool calls to verify hook effect dispatch."))
 
@@ -1011,9 +1306,10 @@ callback with the issued client ID."
          (progn
            (sb-posix:setenv "XDG_STATE_HOME" project-dir 1)
            (let* ((turn 0)
+                  (factory-models nil)
                   (llm-factory
                     (lambda (session)
-                      (declare (ignore session))
+                      (push (cl-ag::session-model session) factory-models)
                       (make-instance
                        'cl-ag:mock-llm
                        :handler
@@ -1085,6 +1381,10 @@ callback with the issued client ID."
                                                                        "params" (cl-ag:json-object "sessionId" sid "configId" "thought_level" "value" "invalid")))
                                  (json:stringify (cl-ag:json-object "jsonrpc" "2.0" "id" 14 "method" "session/set_config_option"
                                                                        "params" (cl-ag:json-object "sessionId" sid "configId" "model" "value" "gpt-4o")))
+                                 (json:stringify (cl-ag:json-object "jsonrpc" "2.0" "id" 19 "method" "session/prompt"
+                                                                       "params" (cl-ag:json-object
+                                                                                 "sessionId" sid
+                                                                                 "prompt" (vector (cl-ag:json-object "type" "text" "text" "check repo")))))
                                  (json:stringify (cl-ag:json-object "jsonrpc" "2.0" "id" 15 "method" "session/set_model"
                                                                        "params" (cl-ag:json-object "sessionId" sid "modelId" "claude-opus")))
                                  (json:stringify (cl-ag:json-object "jsonrpc" "2.0" "id" 16 "method" "session/prompt"
@@ -1117,6 +1417,7 @@ callback with the issued client ID."
                    (assert (equal "off" (gethash "currentValue" (find-config-option (cl-ag::json-get set-gpt4o-resp "result" "configOptions") "thought_level"))))
                    (assert (equal "end_turn" (cl-ag::json-get slash-resp "result" "stopReason")))
                    (assert (equal "end_turn" (cl-ag::json-get prompt-resp "result" "stopReason")))
+                   (assert (equal '("claude-opus" "gpt-4o") factory-models))
                    (assert (member "session_info_update" updates :test #'equal))
                    (assert (member "config_option_update" updates :test #'equal))
                    (assert (member "tool_call" updates :test #'equal))
@@ -1180,7 +1481,11 @@ callback with the issued client ID."
                                  (json:stringify (cl-ag:json-object "jsonrpc" "2.0" "id" 22 "method" "session/load"
                                                                        "params" (cl-ag:json-object "sessionId" sid "cwd" project-dir)))
                                  (json:stringify (cl-ag:json-object "jsonrpc" "2.0" "id" 23 "method" "session/resume"
-                                                                       "params" (cl-ag:json-object "sessionId" "nonexistent-id" "cwd" project-dir))))))
+                                                                       "params" (cl-ag:json-object "sessionId" "nonexistent-id" "cwd" project-dir)))
+                                 (json:stringify (cl-ag:json-object "jsonrpc" "2.0" "id" 24 "method" "session/prompt"
+                                                                       "params" (cl-ag:json-object
+                                                                                 "sessionId" sid
+                                                                                 "prompt" (vector (cl-ag:json-object "type" "text" "text" "after resume"))))))))
                       (out4 (make-string-output-stream)))
                  (cl-ag:run-acp-server :input (make-string-input-stream script-resume)
                                           :output out4
@@ -1222,7 +1527,10 @@ callback with the issued client ID."
                                            (equal "think" (cl-ag::json-get f "params" "update" "kind"))
                                            (equal "Checking git status" (cl-ag::json-get f "params" "update" "title"))))
                                     (subseq frames4 (1+ pos-resume) pos-load)))
-                   (assert (eql -32602 (cl-ag::json-get missing-resp "error" "code")))))))
+                   (assert (eql -32602 (cl-ag::json-get missing-resp "error" "code")))
+                   (assert (equal "end_turn" (cl-ag::json-get (find 24 frames4 :key (lambda (f) (gethash "id" f)))
+                                                             "result" "stopReason")))
+                   (assert (equal '("claude-opus" "claude-opus" "gpt-4o") factory-models))))))
            (check-shared-mode project-dir))
       (if old-state-home
           (sb-posix:setenv "XDG_STATE_HOME" old-state-home 1)
@@ -2147,6 +2455,63 @@ project's image."
                       :arguments-json (json:stringify (cl-ag:json-object "code" code))
                       :arguments (cl-ag:json-object "code" code)))))
 
+(defun check-refused-context-request ()
+  "Verify that a context the image answers with a protocol-error frame fails the turn at once
+instead of being treated as stored."
+  (let ((client (make-instance 'cl-ag:worker-client
+                               :request-fn (lambda (request)
+                                             (cl-ag:json-object "type" "protocol-error"
+                                                                "id" (gethash "id" request)
+                                                                "error" "unreadable"))))
+        (message nil))
+    (handler-case (cl-ag::worker-set-context client "sess-refused" '((:role :user :content "hi")))
+      (cl-ag:cl-ag-error (condition) (setf message (princ-to-string condition))))
+    (assert (equal "The image could not handle set-context: unreadable" message))))
+
+(defun check-image-code-update-form ()
+  "Verify that the form loading new sources into an image lists this checkout's files in
+cl-ag.asd's order and prints readably."
+  (let* ((source (string-right-trim "/" (namestring (truename (merge-pathnames "../" (uiop:pathname-directory-pathname *load-truename*))))))
+         (files (cl-ag::source-files source))
+         (form (cl-ag::image-code-update-form source)))
+    (assert (equal (format nil "~a/src/package.lisp" source) (first files)))
+    (assert (equal (format nil "~a/src/main.lisp" source) (car (last files))))
+    (assert (every #'probe-file files))
+    (assert (equal form (with-standard-io-syntax
+                          (let ((*read-eval* nil))
+                            (read-from-string (prin1-to-string form))))))))
+
+(defun check-acp-large-image (root)
+  "Verify that an ACP prompt carrying an image whose base64 data exceeds 1 MiB reaches the model."
+  (let* ((data (make-string 1200000 :initial-element #\A))
+         (cwd (string-right-trim "/" (namestring root)))
+         (session (cl-ag:make-session :cwd cwd))
+         (sid (cl-ag::session-id session))
+         (seen nil))
+    (cl-ag:session-save session)
+    (cl-ag:run-acp-server
+     :input (make-string-input-stream
+             (format nil "~{~a~%~}"
+                     (list (json:stringify (cl-ag:json-object "jsonrpc" "2.0" "id" 1 "method" "session/load"
+                                                              "params" (cl-ag:json-object "sessionId" sid "cwd" cwd)))
+                           (json:stringify (cl-ag:json-object
+                                            "jsonrpc" "2.0" "id" 2 "method" "session/prompt"
+                                            "params" (cl-ag:json-object
+                                                      "sessionId" sid
+                                                      "prompt" (vector (cl-ag:json-object "type" "text" "text" "see")
+                                                                       (cl-ag:json-object "type" "image" "mimeType" "image/png"
+                                                                                          "data" data))))))))
+     :output (make-string-output-stream)
+     :synchronous-p t
+     :llm-factory (lambda (session)
+                    (declare (ignore session))
+                    (make-instance 'cl-ag:mock-llm
+                                   :handler (lambda (messages &key &allow-other-keys)
+                                              (setf seen (getf (first (getf (car (last messages)) :images)) :data))
+                                              (cl-ag:make-llm-response :text "seen")))))
+    (assert (equal data seen))
+    (cl-ag:session-delete sid)))
+
 (defun check-image-contexts-and-meter (root)
   "Verify that a session's context lives in the image, that a well-formed edit made there is
 adopted with the later messages kept, that a malformed one is reverted with an error, and that
@@ -2367,6 +2732,8 @@ one is announced to the other, and the image outlives every client."
            (check-security-hardening root)
            (check-worker-command-and-mcp-hardening root)
            (check-sse-and-responses-api)
+           (check-responses-call-ids root)
+           (check-responses-http-errors)
            (check-interrupted-tool-history root)
            (check-tool-callback-interruptions root)
            (check-kernel-hooks-recursion-and-session root)
@@ -2378,6 +2745,9 @@ one is announced to the other, and the image outlives every client."
            (check-acp-extended-features root)
            (check-acp-and-session-stability root)
            (check-image-contexts-and-meter root)
+           (check-refused-context-request)
+           (check-image-code-update-form)
+           (check-acp-large-image root)
            (check-image-calls root)
            (check-controller-and-relay root)))
     (if old-models

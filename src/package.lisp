@@ -52,6 +52,7 @@ traversal, parallel regex search, Linux /proc introspection, and protected-path 
                     (#:gray #:trivial-gray-streams))
   (:export #:main
            #:run-self-test
+           #:*source-directory*
            #:*session-id*
            #:*contexts*
            #:context
@@ -201,7 +202,86 @@ and short package-local nicknames for all preloaded Guix Common Lisp libraries."
            #:run-relay
            #:kill-controller
            #:run-self-test
-           #:main)
+           #:main
+           ;; Knowledge contract (Ticket C)
+           #:contract-error
+           #:parse-bounded-json
+           #:canonical-json-string
+           #:canonical-payload-digest
+           #:expand-term
+           #:compact-term
+           #:make-entity-ref
+           #:make-typed-literal
+           #:entity-ref-p
+           #:typed-literal-p
+           #:make-repo-entity-id
+           #:normalize-claim-key
+           #:make-dispute-witness
+           #:detect-outcome-dispute
+           #:validate-plan
+           #:plan->json-object
+           #:validate-plan-revision
+           #:validate-observation
+           #:observation->json-object
+           #:validate-rule-fixture
+           #:rule-fixture->json-object
+           ;; Role resolution & bounded budgets (Ticket B)
+           #:role-resolution-error
+           #:*operator-role-map*
+           #:*budget-clock-fn*
+           #:*active-attempt-budget*
+           #:resolve-role
+           #:make-role-backend
+           #:make-shared-run-budget
+           #:make-attempt-budget-for-run
+           #:decide-budget-action
+           #:reserve-budget
+           #:reconcile-budget
+           #:budget-remaining-seconds
+           #:summarize-catalog-prices
+           ;; Shared KB service & durable evidence (Ticket E)
+           #:open-kb-service
+           #:close-kb-service
+           #:kb-backup
+           #:kb-restore
+           #:make-client-context
+           #:kb-handle-request
+           #:start-kb-socket-server
+           #:kb-socket-call
+           #:open-kb-offline-queue
+           #:kb-client-request
+           #:kb-flush-offline-queue
+           ;; Rule admission & belief revision (Ticket H)
+           #:make-rule-engine
+           #:register-integrity-constraint
+           #:check-integrity-constraints
+           #:propose-and-admit-rule
+           #:revise-kb-beliefs
+           #:retire-kb-rule
+           #:propose-candidate-axiom
+           ;; Cross-work adapters & selective context (Ticket I)
+           #:read-git-revision
+           #:import-graphify-json
+           #:import-consumer-pin
+           #:parse-org-text
+           #:import-org-directory
+           #:preview-org-publication
+           #:build-context-packet
+           #:context-delta-since
+           ;; Independent jobs, isolation, escalation & discovery (Tickets F, G, J)
+           #:*read-only-tool-names*
+           #:*writer-tool-names*
+           #:make-local-file-tool-specs
+           #:open-job-manager
+           #:start-agent-job
+           #:get-job-status
+           #:list-jobs
+           #:cancel-job
+           #:reconcile-job
+           #:wait-for-job
+           #:build-escalation-packet
+           #:discover-candidate-work
+           #:run-bounded-discovery-step)
   (:documentation "Pure Common Lisp coding agent with Jaz-inspired hooks,
 scopes and recursion limits; structured :cl-ag-fs file tools; isolated SBCL worker;
 an argv-only host exit judged by the site approver in auto mode; pure-CL MCP

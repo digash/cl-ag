@@ -28,6 +28,19 @@
     (run-acp-server :input in :output out :synchronous-p t)
     (let ((reply (json:parse (get-output-stream-string out))))
       (assert (eql 1 (json-get reply "result" "protocolVersion")))))
+  ;; Verify v1 knowledge contract, vocabulary, and offline KB service without leaving live handles
+  (assert (string= "prov:wasInformedBy" (compact-term (expand-term "prov:wasInformedBy"))))
+  (let ((plan (validate-plan
+               "{\"v\":1,\"plan\":\"p1\",\"version\":1,\"objective\":\"Self-test\",\"tasks\":[{\"id\":\"t1\",\"goal\":\"g\",\"requires\":[],\"inputs\":[\"repo1/r1\"],\"assumptions\":[],\"checks\":[\"fixture-build\"],\"role\":\"investigator\",\"budget\":{\"calls\":2,\"seconds\":30,\"usd\":0.5}}]}")))
+    (assert (string= "p1" (getf plan :plan))))
+  (let* ((tmp-kb (format nil "/tmp/cl-ag-selftest-kb-~d-~d" (posix:getpid) (random 1000000 (make-random-state t))))
+         (kb (open-kb-service tmp-kb :domain "selftest" :use-vg nil))
+         (ctx (make-client-context :actor "selftest" :project "p1" :domain "selftest")))
+    (unwind-protect
+         (let ((rep (kb-handle-request kb (json-object "v" 1 "op" "status" "request" "st1") ctx)))
+           (assert (eql 0 (json-get rep "data" "seq"))))
+      (close-kb-service kb)
+      (ignore-errors (uiop:delete-directory-tree (uiop:ensure-directory-pathname tmp-kb) :validate t))))
   (format t "PASS: cl-ag self-test.~%")
   t)
 
@@ -35,12 +48,14 @@
   "Parse command-line ARGS into a plist of mode and session options."
   (let ((opts (list :mode :repl :model *default-model*
                     :effort *default-reasoning-effort*
-                    :cwd (fs:cwd) :prompt nil :resume nil)))
+                    :cwd (fs:cwd) :prompt nil :resume nil
+                    :domain "default" :socket nil :store-dir nil)))
     (loop while args
           for arg = (pop args)
           do (cond
                ((string= arg "--acp") (setf (getf opts :mode) :acp))
                ((string= arg "--controller") (setf (getf opts :mode) :controller))
+               ((string= arg "--kb") (setf (getf opts :mode) :kb))
                ((string= arg "--kill") (setf (getf opts :mode) :kill))
                ((string= arg "--worker") (setf (getf opts :mode) :worker))
                ((string= arg "--self-test")
@@ -53,6 +68,9 @@
                ((string= arg "--effort") (setf (getf opts :effort) (pop args)))
                ((string= arg "--cwd") (setf (getf opts :cwd) (pop args)))
                ((string= arg "--resume") (setf (getf opts :resume) (pop args)))
+               ((string= arg "--domain") (setf (getf opts :domain) (pop args)))
+               ((string= arg "--socket") (setf (getf opts :socket) (pop args)))
+               ((string= arg "--store-dir") (setf (getf opts :store-dir) (pop args)))
                ((or (string= arg "-h") (string= arg "--help"))
                 (setf (getf opts :mode) :help))))
     opts))
@@ -64,6 +82,7 @@ Options:~%~
   --acp                  Speak ACP over stdio (for agent-shell), relayed to the project's~%~
                          controller, which this starts with its Lisp image when none runs~%~
   --controller           Run the project's controller and image until killed (started by --acp)~%~
+  --kb                   Run the local durable Knowledge Base NDJSON socket service~%~
   --kill                 Dump the project's image, then stop it and its controller~%~
   --worker               Run the SBCL evaluator worker (normally inside its Guix container)~%~
   --self-test            Run offline self-test suite and exit~%~
@@ -95,7 +114,8 @@ session/cancel for the session named in PARAMS."
   (loop
     (let ((frame (handler-case (json:parse (or (read-line stream nil)
                                                 (error 'cl-ag-error
-                                                       :format-control "The controller closed the connection.")))
+                                                       :format-control "The controller closed the connection."))
+                                            :max-string-length nil)
                    (sb-sys:interactive-interrupt ()
                      (cli-send stream nil "session/cancel"
                                (json-object "sessionId" (gethash "sessionId" params)))
@@ -191,6 +211,18 @@ could not be opened."
        (let ((thread (start-controller (getf opts :cwd))))
          (when thread
            (bt:join-thread thread)))
+       (sb-ext:exit :code 0))
+      (:kb
+       (let* ((store (or (getf opts :store-dir)
+                         (format nil "~a/kb" (worker-state-directory (fs:realpath-resolve (getf opts :cwd))))))
+              (kb (open-kb-service store :domain (getf opts :domain)))
+              (sock (start-kb-socket-server kb :socket-path (getf opts :socket))))
+         (format t "cl-ag KB service listening on ~a (domain=~a, store=~a)~%" sock (kb-domain kb) store)
+         (finish-output)
+         (unwind-protect
+              (when (kb-server-thread kb)
+                (bt:join-thread (kb-server-thread kb)))
+           (close-kb-service kb)))
        (sb-ext:exit :code 0))
       ((:oneshot :repl)
        (sb-ext:exit :code (if (run-cli-client opts) 0 1))))))

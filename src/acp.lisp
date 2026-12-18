@@ -23,6 +23,33 @@ over stdio or a controller socket connection."))
 (defvar *acp-servers-lock* (bt:make-lock "cl-ag-acp-servers")
   "Guards *ACP-SERVERS*.")
 
+(defvar *controller-kb* nil
+  "Optional local KB-SERVICE owned by the active controller when enabled.")
+
+(defvar *controller-job-manager* nil
+  "Optional JOB-MANAGER owned by the active controller for independent agent jobs.")
+
+(defun job-summary->json (summary)
+  "Convert a JOB-SUMMARY-PLIST into a JSON object for ACP status responses."
+  (json-object
+   "jobId" (or (getf summary :job-id) "")
+   "parentId" (or (getf summary :parent-id) 'null)
+   "workId" (or (getf summary :work-id) "")
+   "attemptId" (or (getf summary :attempt-id) "")
+   "attemptVersion" (or (getf summary :attempt-version) 1)
+   "runId" (or (getf summary :run-id) "")
+   "role" (or (getf summary :role) "")
+   "mode" (string-downcase (symbol-name (or (getf summary :mode) :read-only)))
+   "cwd" (or (getf summary :cwd) "")
+   "inputs" (coerce (or (getf summary :inputs) nil) 'vector)
+   "checks" (coerce (or (getf summary :checks) nil) 'vector)
+   "status" (string-downcase (symbol-name (or (getf summary :status) :pending)))
+   "hypothesisTruth" (or (getf summary :hypothesis-truth) "open")
+   "result" (or (getf summary :result) "")
+   "error" (or (getf summary :error) 'null)
+   "createdAt" (or (getf summary :created-at) "")
+   "updatedAt" (or (getf summary :updated-at) "")))
+
 (defun acp-write-frame (server object)
   "Write one JSON-RPC 2.0 NDJSON line OBJECT to SERVER's output stream."
   (bt:with-lock-held ((acp-write-lock server))
@@ -1180,13 +1207,68 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
       ((equal method "session/cancel")
        (let ((sid (gethash "sessionId" params)))
          (when sid (acp-cancel-session server sid))))
+      ((equal method "_kb/status")
+       (if *controller-kb*
+           (let* ((proj (or (gethash "project" params) "default"))
+                  (ctx (make-client-context :actor "acp-client" :project proj :domain (kb-domain *controller-kb*)))
+                  (reply (kb-handle-request *controller-kb*
+                                            (json-object "v" 1 "op" "status" "request" (princ-to-string id))
+                                            ctx)))
+             (acp-send-result server id reply))
+           (acp-send-result server id (json-object "available" nil "reason" "KB service not active."))))
+      ((equal method "_kb/request")
+       (if *controller-kb*
+           (let* ((proj (or (gethash "project" params) "default"))
+                  (req-payload (gethash "payload" params))
+                  (ctx (make-client-context :actor (or (gethash "actor" params) "acp-client")
+                                            :project proj
+                                            :domain (kb-domain *controller-kb*)
+                                            :provider-disclosable (not (null (gethash "providerDisclosable" params))))))
+             (if (hash-table-p req-payload)
+                 (acp-send-result server id (kb-handle-request *controller-kb* req-payload ctx))
+                 (acp-send-error server id -32602 "_kb/request requires object params.payload.")))
+           (acp-send-error server id -32000 "KB service not active.")))
+      ((equal method "_jobs/start")
+       (if *controller-job-manager*
+           (let* ((objective (gethash "objective" params))
+                  (cwd (or (gethash "cwd" params) (fs:cwd)))
+                  (work-id (gethash "workId" params))
+                  (role (or (gethash "role" params) "investigator"))
+                  (mode (if (equal (gethash "mode" params) "writer") :writer :read-only))
+                  (inputs (let ((v (gethash "inputs" params))) (when (vectorp v) (coerce v 'list))))
+                  (checks (let ((v (gethash "checks" params))) (when (vectorp v) (coerce v 'list))))
+                  (handle (start-agent-job *controller-job-manager*
+                                           :objective objective :cwd cwd :work-id work-id
+                                           :role role :mode mode :inputs inputs :checks checks)))
+             (acp-send-result server id (job-summary->json handle)))
+           (acp-send-error server id -32000 "Job manager not active.")))
+      ((equal method "_jobs/status")
+       (if *controller-job-manager*
+           (let ((st (get-job-status *controller-job-manager* (gethash "jobId" params))))
+             (if st
+                 (acp-send-result server id (job-summary->json st))
+                 (acp-send-error server id -32602 "Unknown jobId.")))
+           (acp-send-error server id -32000 "Job manager not active.")))
+      ((equal method "_jobs/list")
+       (if *controller-job-manager*
+           (acp-send-result server id
+                            (json-object "jobs" (coerce (mapcar #'job-summary->json
+                                                                (list-jobs *controller-job-manager*))
+                                                        'vector)))
+           (acp-send-result server id (json-object "jobs" (vector)))))
+      ((equal method "_jobs/cancel")
+       (if *controller-job-manager*
+           (let ((ok (cancel-job *controller-job-manager* (gethash "jobId" params))))
+             (acp-send-result server id (json-object "cancelled" (if ok t nil))))
+           (acp-send-error server id -32000 "Job manager not active.")))
       (id
        (acp-send-error server id -32601 (format nil "Method not found: ~a" method))))))
 
 (defun run-acp-server (&key (input *standard-input*) (output *standard-output*)
                             llm-factory synchronous-p)
   "Run the ACP JSON-RPC 2.0 server loop for one client, reading lines from INPUT and writing to
-OUTPUT, until INPUT ends. The project's image stays up."
+OUTPUT, until INPUT ends. The project's image stays up. A message may hold strings of any
+length, such as a large pasted image."
   (let ((server (make-instance 'acp-server
                                :input input
                                :output output
@@ -1198,7 +1280,7 @@ OUTPUT, until INPUT ends. The project's image stays up."
          (loop for line = (read-line input nil :eof)
                until (eq line :eof)
                when (plusp (length (string-trim '(#\Space #\Tab #\Return) line)))
-                 do (let ((parsed (handler-case (json:parse line)
+                 do (let ((parsed (handler-case (json:parse line :max-string-length nil)
                                     (error (condition)
                                       (acp-send-error server nil -32700 (princ-to-string condition))
                                       nil))))

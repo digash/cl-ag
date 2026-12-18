@@ -8,6 +8,9 @@
 (defvar *tool-scope* nil
   "Optional scoped list of TOOL-SPEC instances overriding default tools inside WITH-AGENT-SCOPE.")
 
+(defvar *active-attempt-budget* nil
+  "Dynamically bound ATTEMPT-BUDGET active during an assigned INVOKE call, or NIL for ordinary sessions.")
+
 (defvar *invoke-depth* 0
   "Current recursion depth of nested INVOKE calls.")
 

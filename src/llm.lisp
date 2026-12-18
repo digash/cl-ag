@@ -65,8 +65,9 @@
                                    (getf image :mime-type)
                                    (getf image :data))))
 
-(defun message-to-responses-items (message)
-  "Convert internal conversation MESSAGE plist into one or more Responses API input items."
+(defun message-to-responses-items (message &optional (call-id #'identity))
+  "Convert internal conversation MESSAGE plist into one or more Responses API input items,
+sending each tool call ID through CALL-ID."
   (let ((role (getf message :role)))
     (cond
       ((eq role :summary)
@@ -92,13 +93,13 @@
            (push (json-object "role" "assistant" "content" text) items))
          (dolist (call calls)
            (push (json-object "type" "function_call"
-                              "call_id" (tool-call-id call)
+                              "call_id" (funcall call-id (tool-call-id call))
                               "name" (tool-call-name call)
                               "arguments" (tool-call-arguments-json call))
                  items))
          (nreverse items)))
       ((eq role :tool-result)
-       (let ((call-id (getf message :tool-call-id))
+       (let ((call-id (funcall call-id (getf message :tool-call-id)))
              (text (or (getf message :content) ""))
              (images (getf message :images)))
          (if images
@@ -118,9 +119,42 @@
                                 "output" text)))))
       (t nil))))
 
+(defun responses-call-id-limit (model)
+  "Return the longest call_id MODEL's Responses API accepts, or NIL when it sets no limit.
+Only GPT models are known to limit it; Gemini needs its signed IDs back unchanged."
+  (when (uiop:string-prefix-p "gpt-" model) 64))
+
+(defun call-id-projection (messages limit)
+  "Return a function mapping each tool call ID in MESSAGES longer than LIMIT to a distinct ID of
+LIMIT characters, call_ and SHA-256 hexadecimal digits, and every other ID to itself."
+  (let ((ids (loop for message in messages
+                   append (if (eq (getf message :role) :tool-result)
+                              (list (getf message :tool-call-id))
+                              (mapcar #'tool-call-id (getf message :tool-calls)))))
+        (taken (make-hash-table :test #'equal))
+        (projected (make-hash-table :test #'equal)))
+    (dolist (id ids)
+      (when (<= 1 (length id) limit)
+        (setf (gethash id taken) t)))
+    (dolist (id ids)
+      (when (and (< limit (length id)) (not (gethash id projected)))
+        (setf (gethash id projected)
+              (loop for counter from 0
+                    for candidate = (format nil "call_~a"
+                                            (subseq (sha256-hex (if (zerop counter)
+                                                                    id
+                                                                    (format nil "~a~d" id counter)))
+                                                    0 (- limit 5)))
+                    unless (gethash candidate taken)
+                      return (setf (gethash candidate taken) candidate)))))
+    (lambda (id) (gethash id projected id))))
+
 (defun build-responses-payload (backend messages system tools &key (stream t))
-  "Construct the JSON payload for OpenAI Responses API from MESSAGES, SYSTEM, and TOOLS."
-  (let* ((input (loop for msg in messages append (message-to-responses-items msg)))
+  "Construct the JSON payload for OpenAI Responses API from MESSAGES, SYSTEM, and TOOLS,
+projecting tool call IDs into the destination model's limit without changing MESSAGES."
+  (let* ((limit (responses-call-id-limit (llm-model backend)))
+         (call-id (if limit (call-id-projection messages limit) #'identity))
+         (input (loop for msg in messages append (message-to-responses-items msg call-id)))
          (payload (json-object
                   "model" (llm-model backend)
                   "input" (coerce input 'vector)
@@ -318,15 +352,41 @@
        :cached-tokens cached-tokens
        :cost-usd cost-usd))))
 
-(defun non-retryable-http-error-p (condition)
-  "Return true when CONDITION is a Dexador 4xx error other than 429 Too Many Requests."
-  (let ((status (ignore-errors (uiop:symbol-call '#:dexador '#:response-status condition))))
-    (and (integerp status) (<= 400 status 499) (/= status 429))))
+(defun read-error-body (body)
+  "Return error BODY, a string or a stream closed here, when it holds at most 65536 characters,
+else NIL."
+  (if (streamp body)
+      (unwind-protect
+           (ignore-errors
+            (let* ((buffer (make-string 65537))
+                   (end (read-sequence buffer body)))
+              (when (<= end 65536) (subseq buffer 0 end))))
+        (ignore-errors (close body)))
+      (and (stringp body) (<= (length body) 65536) body)))
+
+(defun responses-error-message (status model body)
+  "Describe a failed Responses request by STATUS, MODEL and the error code, type and parameter
+path in error BODY text, adding the limits of a too-long string. Never repeat BODY itself, which
+can quote the request."
+  (flet ((safe (value)
+           "Return VALUE when it is a short identifier or parameter path, else NIL."
+           (and (stringp value) (cl-ppcre:scan "^[A-Za-z0-9_.\\[\\]-]{1,128}$" value) value)))
+    (let* ((data (and body (ignore-errors (json:parse body))))
+           (code (safe (json-get data "error" "code")))
+           (message (json-get data "error" "message"))
+           (lengths (and (equal code "string_above_max_length") (stringp message)
+                         (cl-ppcre:register-groups-bind (allowed actual)
+                             ("maximum length (\\d+), but got a string with length (\\d+)" message)
+                           (list allowed actual)))))
+      (format nil "Responses HTTP ~d from ~a~@[: ~a~]~@[ at ~a~]~@[ (maximum length ~a, got ~a)~]."
+              status model (or code (safe (json-get data "error" "type")))
+              (safe (json-get data "error" "param")) (first lengths) (second lengths)))))
 
 (defmethod llm-complete ((backend responses-llm) messages
                          &key system tools on-text-delta on-thought-delta)
   "Stream one OpenAI Responses API completion with retries.
-Retries only transient failures before any text or thought delta has been emitted."
+Retries only transient failures before any text or thought delta has been emitted. An HTTP error
+status, returned or signalled by Dexador, is reported by RESPONSES-ERROR-MESSAGE."
   (let* ((base (string-right-trim "/" (or (llm-base-url backend) (provider-base-url "openai"))))
          (url (format nil "~a/responses" base))
          (payload (build-responses-payload backend messages system tools :stream t))
@@ -347,20 +407,17 @@ Retries only transient failures before any text or thought delta has been emitte
                                          (funcall on-thought-delta delta)))))
                (handler-case
                    (multiple-value-bind (body-or-stream status)
-                       (http-post-json url payload
-                                       :bearer-token (openai-bearer-token (llm-key-variable backend))
-                                       :want-stream t
-                                       :read-timeout (llm-read-timeout backend))
+                       (handler-bind ((dex:http-request-failed #'dex:ignore-and-continue))
+                         (http-post-json url payload
+                                         :bearer-token (openai-bearer-token (llm-key-variable backend))
+                                         :want-stream t
+                                         :read-timeout (llm-read-timeout backend)))
                      (when (and (integerp status) (>= status 400))
-                       (let ((err-text (if (streamp body-or-stream)
-                                           (unwind-protect (uiop:slurp-stream-string body-or-stream)
-                                             (ignore-errors (close body-or-stream)))
-                                           (princ-to-string body-or-stream))))
+                       (let ((message (responses-error-message status (llm-model backend)
+                                                               (read-error-body body-or-stream))))
                          (if (and (< attempt attempts) (or (= status 429) (>= status 500)))
                              (sleep (* 0.5 attempt))
-                             (error 'cl-ag-error
-                                    :format-control "Responses HTTP ~d: ~a"
-                                    :format-arguments (list status err-text)))))
+                             (error 'cl-ag-error :format-control "~a" :format-arguments (list message)))))
                      (when (or (null status) (< status 400))
                        (return
                          (if (streamp body-or-stream)
@@ -376,9 +433,7 @@ Retries only transient failures before any text or thought delta has been emitte
                  (agent-aborted (c) (error c))
                  (cl-ag-error (c) (error c))
                  (error (c)
-                   (if (and (< attempt attempts)
-                            (not emitted-delta-p)
-                            (not (non-retryable-http-error-p c)))
+                   (if (and (< attempt attempts) (not emitted-delta-p))
                        (sleep (* 0.5 attempt))
                        (error c))))))))
 
