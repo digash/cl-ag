@@ -149,12 +149,28 @@ LIMIT characters, call_ and SHA-256 hexadecimal digits, and every other ID to it
                       return (setf (gethash candidate taken) candidate)))))
     (lambda (id) (gethash id projected id))))
 
+(defun messages-to-responses-input (messages call-id)
+  "Return the Responses input items for MESSAGES, sending tool call IDs through CALL-ID. The
+function_call_output items of consecutive tool results stay together, and the images those
+results returned follow them, since Gemini rejects a batch of function responses split by a
+user message."
+  (let ((items nil)
+        (images nil))
+    (dolist (message messages)
+      (let ((converted (message-to-responses-items message call-id)))
+        (if (eq (getf message :role) :tool-result)
+            (setf items (cons (first converted) items)
+                  images (revappend (rest converted) images))
+            (setf items (revappend converted (append images items))
+                  images nil))))
+    (nreverse (append images items))))
+
 (defun build-responses-payload (backend messages system tools &key (stream t))
   "Construct the JSON payload for OpenAI Responses API from MESSAGES, SYSTEM, and TOOLS,
 projecting tool call IDs into the destination model's limit without changing MESSAGES."
   (let* ((limit (responses-call-id-limit (llm-model backend)))
          (call-id (if limit (call-id-projection messages limit) #'identity))
-         (input (loop for msg in messages append (message-to-responses-items msg call-id)))
+         (input (messages-to-responses-input messages call-id))
          (payload (json-object
                   "model" (llm-model backend)
                   "input" (coerce input 'vector)

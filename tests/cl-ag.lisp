@@ -283,7 +283,8 @@ answered by one function_call_output in the same order, and return the IDs."
 
 (defun check-responses-call-ids (root)
   "Verify that a GPT request maps oversized call IDs to distinct, exactly paired 64-character IDs
-while short IDs, item order, Gemini requests and the history itself stay unchanged, across a
+while short IDs, Gemini requests and the history itself stay unchanged, that a batch's outputs
+stay together with the images its results returned after them, across a
 retry, a fork, a resumed session, a repaired interrupted cycle and a second GPT turn."
   (let* ((ids (signed-call-ids))
          (history (append (list (list :role :user :content "start"))
@@ -322,8 +323,9 @@ retry, a fork, a resumed session, a repaired interrupted cycle and a second GPT 
                               (gethash "text" caption)))
                (assert (equal '("user" "assistant" "function_call" "function_call" "function_call"
                                 "function_call" "function_call" "function_call"
-                                "function_call_output" "function_call_output" "function_call_output" "user"
-                                "function_call_output" "function_call_output" "function_call_output" "user")
+                                "function_call_output" "function_call_output" "function_call_output"
+                                "function_call_output" "function_call_output" "function_call_output"
+                                "user" "user")
                               (map 'list (lambda (item) (or (gethash "type" item) (gethash "role" item))) input)))
                (assert (equal (loop for n below 6 collect (format nil "{\"path\":\"f~d\"}" n))
                               (map 'list (lambda (item) (gethash "arguments" item))
