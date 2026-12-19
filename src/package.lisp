@@ -61,6 +61,62 @@ traversal, parallel regex search, Linux /proc introspection, and protected-path 
            #:dump-image)
   (:documentation "Persistent NDJSON SBCL evaluator worker, sandboxed by its Guix container's mounts and namespaces."))
 
+(defpackage #:cl-ag-kb
+  (:nicknames #:kb)
+  (:use #:cl)
+  (:local-nicknames (#:fs #:cl-ag-fs)
+                    (#:posix #:sb-posix)
+                    (#:re #:cl-ppcre)
+                    (#:json #:com.inuoe.jzon)
+                    (#:crypto #:ironclad)
+                    (#:bt #:bordeaux-threads))
+  (:export #:service
+           #:open-service
+           #:close-service
+           #:backup
+           #:restore
+           #:make-client-context
+           #:item-visible-p
+           #:observe
+           #:retract
+           #:lookup
+           #:explain
+           #:changes
+           #:propose
+           #:claim
+           #:report
+           #:status
+           #:handle-request
+           #:handle-json-request
+           #:start-socket-server
+           #:socket-call
+           #:open-offline-queue
+           #:client-request
+           #:flush-offline-queue
+           #:expire-history-before
+           #:service-domain
+           #:service-store-dir
+           #:service-lock
+           #:service-vg-graph
+           #:service-seq
+           #:service-min-seq
+           #:service-events
+           #:service-claims
+           #:service-claim-order
+           #:service-dedup
+           #:service-proposals
+           #:service-disputes
+           #:service-attempts
+           #:service-work-owners
+           #:service-pending-digests
+           #:service-run-budgets
+           #:service-plans
+           #:service-server-thread
+           #:service-closed-p
+           #:queue-stale-p
+           #:queue-pending)
+  (:documentation "Durable Knowledge Base service speaking pure S-expressions internally and over its private Unix socket, with a thin JSON adapter only at external boundaries."))
+
 (defpackage #:cl-ag-user
   (:use #:cl #:cl-ag-fs #:arrow-macros)
   (:import-from #:access #:access #:accesses)
@@ -105,7 +161,8 @@ traversal, parallel regex search, Linux /proc introspection, and protected-path 
                     (#:match #:trivia)
                     (#:repl #:repl-utilities)
                     (#:bt #:bordeaux-threads)
-                    (#:dissect #:dissect))
+                    (#:dissect #:dissect)
+                    (#:kb #:cl-ag-kb))
   (:documentation "Default interactive evaluation package for cl-ag's isolated
 SBCL worker, exposing :cl-ag-fs helpers, the session contexts, the forwarded host exit
 and MCP call, arrow macros, access/bind/trivial-do,
@@ -114,6 +171,7 @@ and short package-local nicknames for all preloaded Guix Common Lisp libraries."
 (defpackage #:cl-ag
   (:use #:cl)
   (:local-nicknames (#:fs #:cl-ag-fs)
+                    (#:kb #:cl-ag-kb)
                     (#:posix #:sb-posix)
                     (#:re #:cl-ppcre)
                     (#:json #:com.inuoe.jzon)
@@ -203,6 +261,12 @@ and short package-local nicknames for all preloaded Guix Common Lisp libraries."
            #:kill-controller
            #:run-self-test
            #:main
+           ;; S-expression data wire codec (CL / Scheme / Elisp)
+           #:parse-bounded-sexp
+           #:write-sexp
+           #:sexp->string
+           #:canonical-sexp-string
+           #:canonical-sexp-digest
            ;; Knowledge contract (Ticket C)
            #:contract-error
            #:parse-bounded-json

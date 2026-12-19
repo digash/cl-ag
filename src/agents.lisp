@@ -373,16 +373,13 @@ so unknown side effects are NEVER blindly redispatched."
       (persist-job-unlocked manager job)
       ;; Report reconciled outcome to KB if attached
       (when (jm-kb manager)
-        (kb-handle-request
-         (jm-kb manager)
-         (json-object "v" 1 "op" "report"
-                      "request" (format nil "reconcile-~a-~d" job-id (get-universal-time))
-                      "data" (json-object "attempt" (job-attempt-id job)
-                                          "expectedVersion" (job-attempt-version job)
-                                          "status" (string-downcase (symbol-name status))
-                                          "hypothesisTruth" hypothesis-truth
-                                          "summary" note))
-         (jm-kb-context manager)))
+        (kb:report (jm-kb manager) (jm-kb-context manager)
+                   :request (format nil "reconcile-~a-~d" job-id (get-universal-time))
+                   :attempt (job-attempt-id job)
+                   :expected-version (job-attempt-version job)
+                   :status status
+                   :hypothesis-truth hypothesis-truth
+                   :summary note))
       (job-summary-plist job))))
 
 (defun wait-for-job (manager job-id &key (timeout 30))
@@ -450,26 +447,24 @@ Git worktree and state directory). Refuses empty/NIL tool scopes."
     (ensure-directories-exist (format nil "~a/.keep" job-state-dir))
     ;; Claim durable attempt & reservation against KB if attached
     (when (jm-kb manager)
-      (let* ((claim-req (json-object
-                         "v" 1 "op" "claim"
-                         "request" (format nil "claim-~a" job-id)
-                         "data" (json-object "workId" wid
-                                             "attempt" attempt-id
-                                             "run" run-id
-                                             "role" role
-                                             "exclusive" (if exclusive t nil)
-                                             "replicate" (if replicate t nil)
-                                             "inputDigest" (or input-digest "")
-                                             "check" (or (first checks) ""))))
-             (reply (kb-handle-request (jm-kb manager) claim-req (jm-kb-context manager))))
-        (when (gethash "error" reply)
+      (let ((reply (kb:claim (jm-kb manager) (jm-kb-context manager)
+                             :request (format nil "claim-~a" job-id)
+                             :work-id wid
+                             :attempt attempt-id
+                             :run run-id
+                             :role role
+                             :exclusive exclusive
+                             :replicate replicate
+                             :input-digest (or input-digest "")
+                             :check (or (first checks) ""))))
+        (when (getf reply :error)
           (when worktree-dir (remove-isolated-worktree base-cwd worktree-dir))
           (error 'cl-ag-error :format-control "KB claim rejected for ~a: ~a (~a)"
                               :format-arguments (list wid
-                                                      (json-get reply "error" "code")
-                                                      (json-get reply "error" "message"))))
-        (setf attempt-id (or (json-get reply "data" "attempt") attempt-id)
-              attempt-ver (or (json-get reply "data" "version") 1))))
+                                                      (getf (getf reply :error) :code)
+                                                      (getf (getf reply :error) :message))))
+        (setf attempt-id (or (getf (getf reply :data) :attempt) attempt-id)
+              attempt-ver (or (getf (getf reply :data) :version) 1))))
     ;; Create shared run budget if not supplied
     (let* ((shared-run (or run-budget
                            (bt:with-lock-held ((jm-lock manager))
@@ -572,18 +567,15 @@ Git worktree and state directory). Refuses empty/NIL tool scopes."
                  ;; Report completion back to KB if attached
                  (when (jm-kb manager)
                    (ignore-errors
-                     (kb-handle-request
-                      (jm-kb manager)
-                      (json-object "v" 1 "op" "report"
-                                   "request" (format nil "report-~a" job-id)
-                                   "data" (json-object "attempt" attempt-id
-                                                       "expectedVersion" attempt-ver
-                                                       "status" (string-downcase (symbol-name (job-status job)))
-                                                       "hypothesisTruth" (job-hypothesis-truth job)
-                                                       "calls" (or (getf (job-usage job) :calls) 0)
-                                                       "usd" (or (getf (job-usage job) :usd) 0.0d0)
-                                                       "summary" (job-result job)))
-                      (jm-kb-context manager))))))
+                     (kb:report (jm-kb manager) (jm-kb-context manager)
+                                :request (format nil "report-~a" job-id)
+                                :attempt attempt-id
+                                :expected-version attempt-ver
+                                :status (job-status job)
+                                :hypothesis-truth (job-hypothesis-truth job)
+                                :calls (or (getf (job-usage job) :calls) 0)
+                                :usd (or (getf (job-usage job) :usd) 0.0d0)
+                                :summary (job-result job))))))
              :name (format nil "cl-ag-job-~a" job-id)))
       (job-summary-plist job))))
 
@@ -593,31 +585,21 @@ Git worktree and state directory). Refuses empty/NIL tool scopes."
 
 (defun build-escalation-packet (&key objective decision-id input-revision claim-ids
                                      expected observed alternatives question)
-  "Construct one concise escalation packet for the premium architect (never includes transcripts).
+  "Construct one concise pure S-expression escalation packet for the premium architect (never includes transcripts).
 Keyed by (DECISION-ID, INPUT-REVISION) so each unresolved decision escalates at most once."
   (unless (and (stringp objective) (plusp (length objective))
                (stringp question) (plusp (length question)))
     (error 'cl-ag-error :format-control "Escalation packet requires non-empty objective and question."))
   (let* ((key (format nil "~a@~a" (or decision-id "d1") (or input-revision "r1")))
-         (pkt (json-object "objective" objective
-                           "decisionId" (or decision-id "d1")
-                           "inputRevision" (or input-revision "r1")
-                           "claimIds" (coerce (or claim-ids nil) 'vector)
-                           "expected" (princ-to-string expected)
-                           "observed" (princ-to-string observed)
-                           "alternatives" (coerce (or alternatives nil) 'vector)
-                           "question" question)))
-    (list :key key
-          :objective objective
-          :decision-id (or decision-id "d1")
-          :input-revision (or input-revision "r1")
-          :claim-ids (copy-list claim-ids)
-          :expected expected
-          :observed observed
-          :alternatives (copy-list alternatives)
-          :question question
-          :digest (canonical-payload-digest pkt)
-          :json pkt)))
+         (pkt (list :objective objective
+                    :decision-id (or decision-id "d1")
+                    :input-revision (or input-revision "r1")
+                    :claim-ids (copy-list claim-ids)
+                    :expected (princ-to-string expected)
+                    :observed (princ-to-string observed)
+                    :alternatives (copy-list alternatives)
+                    :question question)))
+    (append (list :key key :digest (canonical-sexp-digest pkt)) pkt)))
 
 (defun discover-candidate-work (kb ctx &key objective opt-in run-budget candidates-spec
                                             (allow-replication nil))
@@ -638,11 +620,11 @@ ALLOW-REPLICATION is true."
   (let ((found nil)
         (active-keys (make-hash-table :test #'equal))
         (verified-keys (make-hash-table :test #'equal)))
-    (bt:with-lock-held ((kb-lock kb))
+    (bt:with-lock-held ((kb:service-lock kb))
       ;; Track active & completed attempts to suppress accidental duplicates
       (maphash (lambda (aid att)
                  (declare (ignore aid))
-                 (when (item-visible-p att ctx)
+                 (when (kb:item-visible-p att ctx)
                    (let ((k (format nil "~a|~a" (or (getf att :input-digest) "") (or (getf att :check) ""))))
                      (cond
                        ((eq (getf att :status) :active)
@@ -660,11 +642,11 @@ ALLOW-REPLICATION is true."
                                     :objective (format nil "Extend unsuccessful branch ~a for ~a"
                                                        (getf att :work-id) objective))
                               found))))))
-               (kb-attempts kb))
+               (kb:service-attempts kb))
       ;; Surface visible disputes as counterexamples needing investigation
       (maphash (lambda (wid w)
                  (declare (ignore wid))
-                 (when (item-visible-p w ctx)
+                 (when (kb:item-visible-p w ctx)
                    (push (list :kind :counterexample
                                :work-id (format nil "resolve-~a" (getf w :id))
                                :dispute-id (getf w :id)
@@ -673,7 +655,7 @@ ALLOW-REPLICATION is true."
                                :check "fixture-build"
                                :objective (format nil "Resolve dispute ~a (~a)" (getf w :id) (getf w :reason)))
                          found)))
-               (kb-disputes kb)))
+               (kb:service-disputes kb)))
     ;; Check caller-supplied unanswered questions / untested alternatives
     (dolist (spec candidates-spec)
       (let* ((dig (or (getf spec :input-digest) (sha256-hex (or (getf spec :work-id) ""))))

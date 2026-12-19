@@ -7,28 +7,20 @@
 (unless (asdf:find-system :cl-ag nil)
   (asdf:load-asd (truename (merge-pathnames "../cl-ag.asd" *load-truename*))))
 (asdf:load-system :cl-ag)
-(dolist (f '("../src/knowledge-contract.lisp" "../src/kb.lisp" "../src/kb-rules.lisp"))
-  (load (truename (merge-pathnames f *load-truename*))))
 
 (defpackage #:cl-ag-kb-rules-tests
   (:use #:cl #:test-support)
-  (:local-nicknames (#:json #:com.inuoe.jzon))
+  (:local-nicknames (#:kb #:cl-ag-kb))
   (:documentation "Standalone tests for Ticket H: rule admission, consistency, belief revision, recursion bounds, and alternate proofs."))
 
 (in-package #:cl-ag-kb-rules-tests)
 
 (defun obs (kb ctx req-id subj pred obj &key (source "s1") (rev "r1") (env "env1") (attempt "a1"))
-  (cl-ag::kb-handle-request
-   kb
-   (cl-ag:json-object
-    "v" 1 "op" "observe" "request" req-id
-    "data" (cl-ag:json-object
-            "attempt" attempt "subject" subj "predicate" pred "object" obj
-            "source" source "revision" rev "environment" env "at" "2026-12-16T10:00:00Z"))
-   ctx))
+  (kb:observe kb ctx :request req-id :attempt attempt :subject subj :predicate pred :object obj
+              :source source :revision rev :environment env :at "2026-12-16T10:00:00Z"))
 
 (defun active-derived-with-pred (kb pred-compact)
-  (let ((pred-iri (cl-ag::expand-term pred-compact))
+  (let ((pred-iri (cl-ag:expand-term pred-compact))
         (out nil))
     (maphash (lambda (id c)
                (declare (ignore id))
@@ -37,7 +29,7 @@
                           (not (getf c :withdrawn-p))
                           (string= (getf c :predicate) pred-iri))
                  (push c out)))
-             (cl-ag::kb-claims kb))
+             (kb:service-claims kb))
     out))
 
 (defun test-communication-rule-version-and-no-false-pass ()
@@ -71,7 +63,7 @@
              (assert (plusp (let ((n 0))
                               (maphash (lambda (id c) (declare (ignore id))
                                          (when (eq (getf c :standing) :inferred) (incf n)))
-                                       (cl-ag::kb-claims kb))
+                                       (kb:service-claims kb))
                               n)))
              (let ((re-admit (cl-ag::propose-and-admit-rule
                               eng

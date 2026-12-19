@@ -28,18 +28,17 @@
     (run-acp-server :input in :output out :synchronous-p t)
     (let ((reply (json:parse (get-output-stream-string out))))
       (assert (eql 1 (json-get reply "result" "protocolVersion")))))
-  ;; Verify v1 knowledge contract, vocabulary, and offline KB service without leaving live handles
+  ;; Verify pure S-expression wire codec, v1 contract, and offline KB service without live handles
+  (assert (equal '(:v 1 :op :status :request "st1")
+                 (parse-bounded-sexp (sexp->string '(:v 1 :op :status :request "st1")))))
   (assert (string= "prov:wasInformedBy" (compact-term (expand-term "prov:wasInformedBy"))))
-  (let ((plan (validate-plan
-               "{\"v\":1,\"plan\":\"p1\",\"version\":1,\"objective\":\"Self-test\",\"tasks\":[{\"id\":\"t1\",\"goal\":\"g\",\"requires\":[],\"inputs\":[\"repo1/r1\"],\"assumptions\":[],\"checks\":[\"fixture-build\"],\"role\":\"investigator\",\"budget\":{\"calls\":2,\"seconds\":30,\"usd\":0.5}}]}")))
-    (assert (string= "p1" (getf plan :plan))))
   (let* ((tmp-kb (format nil "/tmp/cl-ag-selftest-kb-~d-~d" (posix:getpid) (random 1000000 (make-random-state t))))
-         (kb (open-kb-service tmp-kb :domain "selftest" :use-vg nil))
-         (ctx (make-client-context :actor "selftest" :project "p1" :domain "selftest")))
+         (kb (kb:open-service tmp-kb :domain "selftest" :use-vg nil))
+         (ctx (kb:make-client-context :actor "selftest" :project "p1" :domain "selftest")))
     (unwind-protect
-         (let ((rep (kb-handle-request kb (json-object "v" 1 "op" "status" "request" "st1") ctx)))
-           (assert (eql 0 (json-get rep "data" "seq"))))
-      (close-kb-service kb)
+         (let ((rep (kb:status kb ctx :request "st1")))
+           (assert (eql 0 (getf (getf rep :data) :seq))))
+      (kb:close-service kb)
       (ignore-errors (uiop:delete-directory-tree (uiop:ensure-directory-pathname tmp-kb) :validate t))))
   (format t "PASS: cl-ag self-test.~%")
   t)
@@ -217,14 +216,15 @@ could not be opened."
       (:kb
        (let* ((store (or (getf opts :store-dir)
                          (format nil "~a/kb" (worker-state-directory (fs:realpath-resolve (getf opts :cwd))))))
-              (kb (open-kb-service store :domain (getf opts :domain)))
-              (sock (start-kb-socket-server kb :socket-path (getf opts :socket))))
-         (format t "cl-ag KB service listening on ~a (domain=~a, store=~a)~%" sock (kb-domain kb) store)
+              (kb (kb:open-service store :domain (getf opts :domain)))
+              (sock (kb:start-socket-server kb :socket-path (getf opts :socket))))
+         (format t "cl-ag KB service (S-expression socket) listening on ~a (domain=~a, store=~a)~%"
+                 sock (kb:service-domain kb) store)
          (finish-output)
          (unwind-protect
-              (when (kb-server-thread kb)
-                (bt:join-thread (kb-server-thread kb)))
-           (close-kb-service kb)))
+              (when (kb:service-server-thread kb)
+                (bt:join-thread (kb:service-server-thread kb)))
+           (kb:close-service kb)))
        (sb-ext:exit :code 0))
       ((:oneshot :repl)
        (sb-ext:exit :code (if (run-cli-client opts) 0 1))))))

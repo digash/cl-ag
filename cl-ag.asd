@@ -76,6 +76,7 @@
                (:file "worker-client")
                (:file "tools")
                (:file "kernel")
+               (:file "sexp-wire")
                (:file "knowledge-contract")
                (:file "roles")
                (:file "kb")

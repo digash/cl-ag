@@ -7,8 +7,6 @@
 (unless (asdf:find-system :cl-ag nil)
   (asdf:load-asd (truename (merge-pathnames "../cl-ag.asd" *load-truename*))))
 (asdf:load-system :cl-ag)
-(dolist (f '("../src/knowledge-contract.lisp" "../src/roles.lisp" "../src/kb.lisp" "../src/agents.lisp"))
-  (load (truename (merge-pathnames f *load-truename*))))
 
 (defpackage #:cl-ag-agents-tests
   (:use #:cl #:test-support)

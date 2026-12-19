@@ -228,8 +228,17 @@ Never interns symbols."
   (and (listp obj) (eq (getf obj :kind) :literal)))
 
 (defun parse-rdf-term (raw &key project repo-id)
-  "Parse RAW JSON value (string or {\"literal\":...,\"datatype\":...} or {\"iri\":...}) into an entity ref or typed literal."
+  "Parse RAW term (pure S-expression (:literal V :datatype D) / (:iri S) / string / atom,
+or external JSON hash-table) into an entity ref or typed literal."
   (cond
+    ((and (listp raw) (eq (getf raw :kind) :literal))
+     raw)
+    ((and (listp raw) (eq (getf raw :kind) :entity))
+     raw)
+    ((and (listp raw) (member :literal raw))
+     (make-typed-literal (getf raw :literal) (or (getf raw :datatype) "xsd:string")))
+    ((and (listp raw) (stringp (getf raw :iri)))
+     (make-entity-ref (getf raw :iri) :project project :repo-id repo-id))
     ((hash-table-p raw)
      (cond
        ((nth-value 1 (gethash "literal" raw))
@@ -247,6 +256,16 @@ Never interns symbols."
                                    (t "xsd:boolean"))))
     (t
      (contract-fail :invalid "Unsupported RDF term value: ~s" raw))))
+
+(defun serialize-rdf-term-sexp (term &key (compact t))
+  "Serialize structured entity ref or typed literal TERM as a pure S-expression."
+  (cond
+    ((entity-ref-p term)
+     (if compact (compact-term (getf term :iri)) (getf term :iri)))
+    ((typed-literal-p term)
+     (list :literal (getf term :value) :datatype (or (getf term :datatype) "xsd:string")))
+    (t
+     (contract-fail :invalid "Expected entity ref or typed literal, got ~s." term))))
 
 (defun serialize-rdf-term (term &key compact)
   "Serialize structured entity ref or typed literal TERM back to JSON-compatible value."
@@ -729,10 +748,159 @@ a normalized observation plist including canonical payload digest."
                     :args (nreverse norm-args))
               (nreverse vars)))))
 
+(defun validate-observation-sexp (obs-plist &key project repo-id (extra-namespaces nil))
+  "Validate a pure S-expression v1 observation plist (:v 1 :op :observe :request ... :data (...)).
+Rejects caller-supplied trust labels, expands vocabulary IRIs, and returns a normalized plist."
+  (unless (and (listp obs-plist) (keyword-plist-p obs-plist))
+    (contract-fail :invalid "Observation request must be a keyword plist S-expression."))
+  (unless (eql (getf obs-plist :v) 1)
+    (contract-fail :unsupported "Unsupported observation contract version: ~s" (getf obs-plist :v)))
+  (let ((op (getf obs-plist :op)))
+    (unless (or (eq op :observe) (equal op "observe"))
+      (contract-fail :invalid "Observation op must be :observe, got ~s." op)))
+  (let ((req-id (getf obs-plist :request))
+        (data (getf obs-plist :data)))
+    (unless (and (stringp req-id) (plusp (length req-id)))
+      (contract-fail :invalid "Observation requires non-empty string :request."))
+    (reject-executable-string req-id "request")
+    (unless (and (listp data) (keyword-plist-p data))
+      (contract-fail :invalid "Observation requires keyword plist :data."))
+    (dolist (kw '(:actor :project :visibility :origin :standing))
+      (when (or (member kw obs-plist) (member kw data))
+        (contract-fail :invalid "Caller-supplied trust/provenance label ~s is forbidden." kw)))
+    (let ((attempt (getf data :attempt))
+          (subject (getf data :subject))
+          (predicate (getf data :predicate))
+          (raw-object (getf data :object))
+          (source (getf data :source))
+          (revision (getf data :revision))
+          (environment (getf data :environment))
+          (at (getf data :at)))
+      (dolist (pair (list (cons "attempt" attempt)
+                          (cons "subject" subject)
+                          (cons "predicate" predicate)
+                          (cons "source" source)
+                          (cons "revision" revision)
+                          (cons "environment" environment)
+                          (cons "at" at)))
+        (unless (and (stringp (cdr pair)) (plusp (length (cdr pair))))
+          (contract-fail :invalid "Observation data.~a must be a non-empty string." (car pair)))
+        (reject-executable-string (cdr pair) (format nil "data.~a" (car pair))))
+      (unless (re:scan *iso8601-utc-scanner* at)
+        (contract-fail :invalid "Observation data.at must be an ISO-8601 timestamp, got ~s." at))
+      (unless (member :object data)
+        (contract-fail :invalid "Observation data.object is required."))
+      (let* ((pred-iri (expand-term predicate :extra-namespaces extra-namespaces))
+             (subj-ref (parse-rdf-term subject :project project :repo-id repo-id))
+             (obj-term (parse-rdf-term raw-object :project project :repo-id repo-id))
+             (obj-val (if (entity-ref-p obj-term) (getf obj-term :iri) obj-term))
+             (claim-key (normalize-claim-key :subject (getf subj-ref :iri)
+                                             :predicate pred-iri
+                                             :object obj-term
+                                             :project project
+                                             :repo repo-id
+                                             :revision revision
+                                             :environment environment
+                                             :attempt attempt)))
+        (list :v 1
+              :op :observe
+              :request req-id
+              :digest (canonical-sexp-digest data)
+              :claim-key claim-key
+              :attempt attempt
+              :subject (getf subj-ref :iri)
+              :subject-raw subject
+              :predicate pred-iri
+              :predicate-compact (compact-term pred-iri :extra-namespaces extra-namespaces)
+              :object obj-val
+              :object-term obj-term
+              :source source
+              :revision revision
+              :environment environment
+              :at at)))))
+
+(defun validate-rule-atom-sexp (atom field-name &key (extra-namespaces nil))
+  "Validate one positive function-free rule atom list (pred arg1 [arg2]) or vector."
+  (let ((seq (cond ((and (vectorp atom) (not (stringp atom))) (coerce atom 'list))
+                   ((listp atom) atom)
+                   (t (contract-fail :invalid "~a must be a 2- or 3-element list (pred subj [obj])." field-name)))))
+    (unless (<= 2 (length seq) 3)
+      (contract-fail :invalid "~a must have 2 or 3 elements." field-name))
+    (let ((pred (first seq))
+          (args (rest seq)))
+      (unless (and (stringp pred) (plusp (length pred)))
+        (contract-fail :invalid "~a predicate must be a non-empty string." field-name))
+      (when (member pred '("not" "naf" "\\+" "neg" "eval" "lisp" "call") :test #'string-equal)
+        (contract-fail :invalid "Negation or executable predicate ~s is forbidden in v1 rules." pred))
+      (let ((pred-iri (expand-term pred :extra-namespaces extra-namespaces))
+            (vars nil)
+            (norm-args nil))
+        (dolist (arg args)
+          (unless (and (stringp arg) (plusp (length arg)))
+            (contract-fail :invalid "~a arguments must be flat non-empty strings (function-free)." field-name))
+          (reject-executable-string arg field-name)
+          (cond
+            ((rule-variable-p arg)
+             (push arg vars)
+             (push (list :var arg) norm-args))
+            ((char= (char arg 0) #\?)
+             (contract-fail :invalid "Malformed variable name ~s in ~a." arg field-name))
+            (t
+             (push (list :const (if (or (full-iri-p arg) (position #\: arg))
+                                    (expand-term arg :extra-namespaces extra-namespaces)
+                                    arg))
+                   norm-args))))
+        (values (list :predicate pred-iri
+                      :predicate-compact (compact-term pred-iri :extra-namespaces extra-namespaces)
+                      :args (nreverse norm-args))
+                (nreverse vars))))))
+
+(defun validate-rule-sexp (rule-plist &key (extra-namespaces nil))
+  "Validate a pure S-expression compact rule plist (:id ... :version ... :head (...) :body ((...) ...))."
+  (unless (and (listp rule-plist) (keyword-plist-p rule-plist))
+    (contract-fail :invalid "Rule must be a keyword plist S-expression."))
+  (let ((id (getf rule-plist :id))
+        (version (getf rule-plist :version))
+        (head (getf rule-plist :head))
+        (body (getf rule-plist :body)))
+    (unless (and (stringp id) (plusp (length id)))
+      (contract-fail :invalid "Rule requires non-empty string :id."))
+    (reject-executable-string id "rule.id")
+    (unless (and (integerp version) (plusp version))
+      (contract-fail :invalid "Rule requires positive integer :version."))
+    (unless (and (listp body) (plusp (length body)))
+      (contract-fail :invalid "Rule requires non-empty list :body."))
+    (when (> (length body) 16)
+      (contract-fail :limit "Rule body exceeds maximum of 16 premises."))
+    (multiple-value-bind (norm-head head-vars)
+        (validate-rule-atom-sexp head "rule.head" :extra-namespaces extra-namespaces)
+      (let ((body-atoms nil)
+            (body-vars nil))
+        (loop for atom in body
+              for idx from 0
+              do (multiple-value-bind (norm-atom vars)
+                     (validate-rule-atom-sexp atom (format nil "rule.body[~d]" idx)
+                                              :extra-namespaces extra-namespaces)
+                   (push norm-atom body-atoms)
+                   (setf body-vars (append body-vars vars))))
+        (dolist (hv head-vars)
+          (unless (member hv body-vars :test #'string=)
+            (contract-fail :invalid "Rule ~a violates range-restriction: head variable ~a not in body."
+                           id hv)))
+        (list :id id
+              :version version
+              :head norm-head
+              :body (nreverse body-atoms)
+              :head-vars (remove-duplicates head-vars :test #'string=)
+              :body-vars (remove-duplicates body-vars :test #'string=)
+              :digest (canonical-sexp-digest rule-plist))))))
+
 (defun validate-rule-fixture (rule-or-json &key (extra-namespaces nil))
-  "Validate a v1 compact rule JSON string or hash-table.
-Enforces finite, function-free, positive, range-restricted Datalog fragment:
-every head variable must appear in the body; no negation or executable strings."
+  "Validate a compact rule from a pure S-expression plist OR external v1 JSON string/hash-table.
+Enforces finite, function-free, positive, range-restricted Datalog fragment."
+  (when (and (listp rule-or-json) (keyword-plist-p rule-or-json))
+    (return-from validate-rule-fixture
+      (validate-rule-sexp rule-or-json :extra-namespaces extra-namespaces)))
   (let ((obj (if (stringp rule-or-json)
                  (parse-bounded-json rule-or-json)
                  rule-or-json)))

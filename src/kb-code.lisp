@@ -39,17 +39,17 @@ Returns plist (:imported :retracted :unchanged :digest :revision)."
       (contract-fail :invalid "Graphify JSON requires array field \"edges\"."))
     ;; First gather existing active claims from this exact source-id in this project
     (let ((existing-by-key (make-hash-table :test #'equal)))
-      (bt:with-lock-held ((kb-lock kb))
+      (bt:with-lock-held ((kb:service-lock kb))
         (maphash (lambda (cid c)
                    (declare (ignore cid))
                    (when (and (not (getf c :retracted-p))
                               (equal (getf c :source) source-id)
                               (equal (getf c :project) (getf ctx :project))
-                              (item-visible-p c ctx))
+                              (kb:item-visible-p c ctx))
                      (setf (gethash (list (getf c :subject) (getf c :predicate) (getf c :object))
                                     existing-by-key)
                            c)))
-                 (kb-claims kb)))
+                 (kb:service-claims kb)))
       (loop for edge across edges
             for idx from 0
             do (unless (hash-table-p edge)
@@ -72,22 +72,19 @@ Returns plist (:imported :retracted :unchanged :digest :revision)."
                      (let* ((req-id (format nil "graphify-~a-~a"
                                             source-id
                                             (subseq (sha256-hex (format nil "~a|~a|~a|~a" from-iri pred-iri to-iri rev)) 0 16)))
-                            (obs (json-object
-                                  "v" 1 "op" "observe" "request" req-id
-                                  "data" (json-object
-                                          "attempt" (format nil "import-~a" ext-ver)
-                                          "subject" from-iri
-                                          "predicate" pred-compact
-                                          "object" to-iri
-                                          "source" source-id
-                                          "revision" rev
-                                          "environment" environment
-                                          "at" (iso-timestamp))))
-                            (rep (kb-handle-request kb obs ctx))
-                            (cid (json-get rep "data" "claim")))
+                            (rep (kb:observe kb ctx
+                                             :request req-id
+                                             :attempt (format nil "import-~a" ext-ver)
+                                             :subject from-iri
+                                             :predicate pred-compact
+                                             :object to-iri
+                                             :source source-id
+                                             :revision rev
+                                             :environment environment))
+                            (cid (getf (getf rep :data) :claim)))
                        (when cid
-                         (bt:with-lock-held ((kb-lock kb))
-                           (let ((c (gethash cid (kb-claims kb))))
+                         (bt:with-lock-held ((kb:service-lock kb))
+                           (let ((c (gethash cid (kb:service-claims kb))))
                              (when c
                                (setf (getf c :confidence) confidence
                                      (getf c :extractor-version) ext-ver
@@ -98,11 +95,10 @@ Returns plist (:imported :retracted :unchanged :digest :revision)."
         (maphash (lambda (tkey claim)
                    (unless (gethash tkey seen-keys)
                      (let ((req-id (format nil "retract-~a-~a-~a" source-id (getf claim :id) (subseq digest 0 10))))
-                       (kb-handle-request kb
-                                          (json-object "v" 1 "op" "retract" "request" req-id
-                                                       "data" (json-object "claim" (getf claim :id)
-                                                                           "reason" "absent-in-complete-scan"))
-                                          ctx)
+                       (kb:retract kb ctx
+                                   :request req-id
+                                   :claim (getf claim :id)
+                                   :reason "absent-in-complete-scan")
                        (incf retracted))))
                  existing-by-key)))
     (list :imported imported :unchanged unchanged :retracted retracted
@@ -115,34 +111,26 @@ PRODUCER-REPO@PRODUCER-REV:ARTIFACT-PATH (never joining by basename!)."
   (let* ((consumer-iri (make-repo-entity-id consumer-repo "pin.json" consumer-rev))
          (artifact-iri (make-repo-entity-id producer-repo artifact-path producer-rev))
          (producer-iri (make-repo-entity-id producer-repo "producer" producer-rev))
-         (r1 (kb-handle-request
-              kb
-              (json-object "v" 1 "op" "observe"
-                           "request" (format nil "pin-gen-~a-~a-~a" producer-repo producer-rev artifact-path)
-                           "data" (json-object "attempt" "pin-import"
-                                               "subject" artifact-iri
-                                               "predicate" "prov:wasGeneratedBy"
-                                               "object" producer-iri
-                                               "source" source-id
-                                               "revision" producer-rev
-                                               "environment" environment
-                                               "at" (iso-timestamp)))
-              ctx))
-         (r2 (kb-handle-request
-              kb
-              (json-object "v" 1 "op" "observe"
-                           "request" (format nil "pin-use-~a-~a-~a-~a" consumer-repo consumer-rev producer-repo producer-rev)
-                           "data" (json-object "attempt" "pin-import"
-                                               "subject" consumer-iri
-                                               "predicate" "prov:used"
-                                               "object" artifact-iri
-                                               "source" source-id
-                                               "revision" consumer-rev
-                                               "environment" environment
-                                               "at" (iso-timestamp)))
-              ctx)))
-    (list :generated-claim (json-get r1 "data" "claim")
-          :used-claim (json-get r2 "data" "claim")
+         (r1 (kb:observe kb ctx
+                         :request (format nil "pin-gen-~a-~a-~a" producer-repo producer-rev artifact-path)
+                         :attempt "pin-import"
+                         :subject artifact-iri
+                         :predicate "prov:wasGeneratedBy"
+                         :object producer-iri
+                         :source source-id
+                         :revision producer-rev
+                         :environment environment))
+         (r2 (kb:observe kb ctx
+                         :request (format nil "pin-use-~a-~a-~a-~a" consumer-repo consumer-rev producer-repo producer-rev)
+                         :attempt "pin-import"
+                         :subject consumer-iri
+                         :predicate "prov:used"
+                         :object artifact-iri
+                         :source source-id
+                         :revision consumer-rev
+                         :environment environment)))
+    (list :generated-claim (getf (getf r1 :data) :claim)
+          :used-claim (getf (getf r2 :data) :claim)
           :consumer-iri consumer-iri
           :artifact-iri artifact-iri
           :producer-iri producer-iri)))

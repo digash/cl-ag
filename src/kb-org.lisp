@@ -132,74 +132,58 @@ Never writes back to Org files, never evaluates code blocks, never grants TODO e
                          (incf headings-count)
                          (let* ((hid (format nil "urn:cl-ag:org:node:~a" (getf h :stable-id)))
                                 (req-id (format nil "org-h-~a-~a" (getf h :stable-id) revision)))
-                           (kb-handle-request
-                            kb
-                            (json-object "v" 1 "op" "observe" "request" req-id
-                                         "data" (json-object "attempt" "org-import"
-                                                             "subject" hid
-                                                             "predicate" "org:heading"
-                                                             "object" (json-object "literal" (getf h :title)
-                                                                                   "datatype" "xsd:string")
-                                                             "source" source-id
-                                                             "revision" revision
-                                                             "environment" "org"
-                                                             "at" (iso-timestamp)))
-                            ctx)
+                           (kb:observe kb ctx
+                                       :request req-id
+                                       :attempt "org-import"
+                                       :subject hid
+                                       :predicate "org:heading"
+                                       :object (list :literal (getf h :title) :datatype "xsd:string")
+                                       :source source-id
+                                       :revision revision
+                                       :environment "org")
                            (incf imported-claims)
                            (when (and (getf h :todo)
                                       (member (getf h :todo) '("TODO" "NEXT" "WAITING") :test #'string=))
                              (incf open-actions-count)
                              ;; Strictly informational metadata, never execution authority!
-                             (kb-handle-request
-                              kb
-                              (json-object "v" 1 "op" "observe"
-                                           "request" (format nil "org-todo-~a-~a" (getf h :stable-id) revision)
-                                           "data" (json-object "attempt" "org-import"
-                                                               "subject" hid
-                                                               "predicate" "org:openAction"
-                                                               "object" (json-object "literal" (getf h :title)
-                                                                                     "datatype" "xsd:string")
-                                                               "source" source-id
-                                                               "revision" revision
-                                                               "environment" "org"
-                                                               "at" (iso-timestamp)))
-                              ctx))))
+                             (kb:observe kb ctx
+                                         :request (format nil "org-todo-~a-~a" (getf h :stable-id) revision)
+                                         :attempt "org-import"
+                                         :subject hid
+                                         :predicate "org:openAction"
+                                         :object (list :literal (getf h :title) :datatype "xsd:string")
+                                         :source source-id
+                                         :revision revision
+                                         :environment "org"))))
                        (dolist (lnk (getf parsed :links))
                          (let ((req-id (format nil "org-lnk-~a"
                                                (subseq (sha256-hex (format nil "~a|~a"
                                                                            (or (getf lnk :from) "")
                                                                            (getf lnk :target)))
                                                        0 16))))
-                           (kb-handle-request
-                            kb
-                            (json-object "v" 1 "op" "observe" "request" req-id
-                                         "data" (json-object "attempt" "org-import"
-                                                             "subject" (format nil "urn:cl-ag:org:page:~a"
-                                                                               (subseq (sha256-hex (or (getf lnk :from) (namestring file))) 0 12))
-                                                             "predicate" "dcterms:references"
-                                                             "object" (json-object "literal" (getf lnk :target)
-                                                                                   "datatype" "xsd:string")
-                                                             "source" source-id
-                                                             "revision" revision
-                                                             "environment" "org"
-                                                             "at" (iso-timestamp)))
-                            ctx)
+                           (kb:observe kb ctx
+                                       :request req-id
+                                       :attempt "org-import"
+                                       :subject (format nil "urn:cl-ag:org:page:~a"
+                                                        (subseq (sha256-hex (or (getf lnk :from) (namestring file))) 0 12))
+                                       :predicate "dcterms:references"
+                                       :object (list :literal (getf lnk :target) :datatype "xsd:string")
+                                       :source source-id
+                                       :revision revision
+                                       :environment "org")
                            (incf imported-claims)))
                        (dolist (corr (getf parsed :corrections))
                          (let ((req-id (format nil "org-corr-~a" (subseq (sha256-hex corr) 0 16))))
-                           (kb-handle-request
-                            kb
-                            (json-object "v" 1 "op" "observe" "request" req-id
-                                         "data" (json-object "attempt" "org-import"
-                                                             "subject" (format nil "urn:cl-ag:org:corr:~a"
-                                                                               (subseq (sha256-hex corr) 0 12))
-                                                             "predicate" "org:correction"
-                                                             "object" (json-object "literal" corr "datatype" "xsd:string")
-                                                             "source" source-id
-                                                             "revision" revision
-                                                             "environment" "org"
-                                                             "at" (iso-timestamp)))
-                            ctx)
+                           (kb:observe kb ctx
+                                       :request req-id
+                                       :attempt "org-import"
+                                       :subject (format nil "urn:cl-ag:org:corr:~a"
+                                                        (subseq (sha256-hex corr) 0 12))
+                                       :predicate "org:correction"
+                                       :object (list :literal corr :datatype "xsd:string")
+                                       :source source-id
+                                       :revision revision
+                                       :environment "org")
                            (incf imported-claims))))))))
       (walk-dir (uiop:ensure-directory-pathname root-dir)))
     (list :files-visited (nreverse visited-files)
@@ -213,11 +197,11 @@ Never writes back to Org files, never evaluates code blocks, never grants TODO e
 deduplicated against EXISTING-ORG-TEXT. Never writes back to disk automatically!"
   (let ((items nil)
         (skipped-dups 0))
-    (bt:with-lock-held ((kb-lock kb))
-      (dolist (cid (reverse (kb-claim-order kb)))
-        (let ((c (gethash cid (kb-claims kb))))
+    (bt:with-lock-held ((kb:service-lock kb))
+      (dolist (cid (reverse (kb:service-claim-order kb)))
+        (let ((c (gethash cid (kb:service-claims kb))))
           (when (and c (not (getf c :retracted-p)) (not (getf c :withdrawn-p))
-                     (item-visible-p c ctx))
+                     (kb:item-visible-p c ctx))
             (let* ((key-marker (format nil ":KB_CLAIM_ID: ~a" cid))
                    (line (format nil "** ~a ~a ~a~%:PROPERTIES:~%:KB_CLAIM_ID: ~a~%:SOURCE: ~a~%:REVISION: ~a~%:END:~%- Provenance: source=~a rev=~a env=~a standing=~a~%"
                                  (compact-term (getf c :subject))

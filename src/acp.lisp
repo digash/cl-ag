@@ -1217,22 +1217,23 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
       ((equal method "_kb/status")
        (if *controller-kb*
            (let* ((proj (or (gethash "project" params) "default"))
-                  (ctx (make-client-context :actor "acp-client" :project proj :domain (kb-domain *controller-kb*)))
-                  (reply (kb-handle-request *controller-kb*
-                                            (json-object "v" 1 "op" "status" "request" (princ-to-string id))
-                                            ctx)))
+                  (ctx (kb:make-client-context :actor "acp-client" :project proj
+                                               :domain (kb:service-domain *controller-kb*)))
+                  (reply (kb:handle-json-request *controller-kb*
+                                                 (json-object "v" 1 "op" "status" "request" (princ-to-string id))
+                                                 ctx)))
              (acp-send-result server id reply))
            (acp-send-result server id (json-object "available" nil "reason" "KB service not active."))))
       ((equal method "_kb/request")
        (if *controller-kb*
            (let* ((proj (or (gethash "project" params) "default"))
                   (req-payload (gethash "payload" params))
-                  (ctx (make-client-context :actor (or (gethash "actor" params) "acp-client")
-                                            :project proj
-                                            :domain (kb-domain *controller-kb*)
-                                            :provider-disclosable (not (null (gethash "providerDisclosable" params))))))
+                  (ctx (kb:make-client-context :actor (or (gethash "actor" params) "acp-client")
+                                               :project proj
+                                               :domain (kb:service-domain *controller-kb*)
+                                               :provider-disclosable (not (null (gethash "providerDisclosable" params))))))
              (if (hash-table-p req-payload)
-                 (acp-send-result server id (kb-handle-request *controller-kb* req-payload ctx))
+                 (acp-send-result server id (kb:handle-json-request *controller-kb* req-payload ctx))
                  (acp-send-error server id -32602 "_kb/request requires object params.payload.")))
            (acp-send-error server id -32000 "KB service not active.")))
       ((equal method "_jobs/start")

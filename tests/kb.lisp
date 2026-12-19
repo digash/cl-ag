@@ -7,213 +7,211 @@
 (unless (asdf:find-system :cl-ag nil)
   (asdf:load-asd (truename (merge-pathnames "../cl-ag.asd" *load-truename*))))
 (asdf:load-system :cl-ag)
-(unless (fboundp 'cl-ag::validate-plan)
-  (load (truename (merge-pathnames "../src/knowledge-contract.lisp" *load-truename*))))
-(unless (fboundp 'cl-ag::open-kb-service)
-  (load (truename (merge-pathnames "../src/kb.lisp" *load-truename*))))
 
 (defpackage #:cl-ag-kb-tests
   (:use #:cl #:test-support)
-  (:local-nicknames (#:json #:com.inuoe.jzon))
-  (:documentation "Standalone tests for Ticket E: durable KB service, cursors, visibility, dedup, claims, backup/restore, and offline queue."))
+  (:local-nicknames (#:kb #:cl-ag-kb))
+  (:documentation "Tests for pure S-expression KB service (kb: namespace), wire safety, Guile/Elisp interop, cursors, visibility, dedup, claims, backup/restore, and offline queue."))
 
 (in-package #:cl-ag-kb-tests)
 
-(defun obs-req (req-id subject pred obj &key (attempt "a1") (source "fixture1")
-                                             (revision "rev1") (env "env1")
-                                             (at "2026-12-16T10:00:00Z"))
-  (cl-ag:json-object
-   "v" 1 "op" "observe" "request" req-id
-   "data" (cl-ag:json-object
-           "attempt" attempt "subject" subject "predicate" pred "object" obj
-           "source" source "revision" revision "environment" env "at" at)))
+(defun obs-sexp (req-id subject pred obj &key (attempt "a1") (source "fixture1")
+                                              (revision "rev1") (env "env1")
+                                              (at "2026-12-16T10:00:00Z"))
+  (list :v 1 :op :observe :request req-id
+        :data (list :attempt attempt :subject subject :predicate pred :object obj
+                    :source source :revision revision :environment env :at at)))
+
+(defun test-sexp-wire-safety-and-cross-lisp-interop ()
+  "Verify safe non-interning sexp codec and cross-dialect readability in Common Lisp, Guile Scheme, and Emacs Lisp."
+  (let* ((msg (obs-sexp "q1" "res1" "earl:outcome" "earl:failed"))
+         (wire (cl-ag:sexp->string msg))
+         (parsed (cl-ag:parse-bounded-sexp wire)))
+    (assert (equal parsed msg))
+    ;; Canonical digest is plist key-order invariant
+    (assert (string= (cl-ag:canonical-sexp-digest '(:b 2 :a 1))
+                     (cl-ag:canonical-sexp-digest '(:a 1 :b 2))))
+    ;; Rejects reader macros (#.) and untrusted bare symbols/unknown keywords (zero interning!)
+    (assert (handler-case (progn (cl-ag:parse-bounded-sexp "#.(+ 1 2)") nil)
+              (cl-ag:cl-ag-error () t)))
+    (assert (handler-case (progn (cl-ag:parse-bounded-sexp "(:v 1 :untrusted-new-keyword-xyz 1)") nil)
+              (cl-ag:cl-ag-error () t)))
+    (assert (null (find-symbol "UNTRUSTED-NEW-KEYWORD-XYZ" :keyword)))
+    (assert (handler-case (progn (cl-ag:parse-bounded-sexp "(eval (+ 1 2))") nil)
+              (cl-ag:cl-ag-error () t)))
+    ;; Accepts Scheme booleans #t / #f
+    (assert (equal '(:ok t :stale nil) (cl-ag:parse-bounded-sexp "(:ok #t :stale #f)")))
+    ;; Verify Emacs Lisp natively reads wire S-expression without modification
+    (multiple-value-bind (out err code)
+        (uiop:run-program (list "emacs" "-Q" "--batch" "--eval"
+                                (format nil "(let ((x (read ~s))) (princ (plist-get x :request)))" wire))
+                          :output :string :error-output :string :ignore-error-status t)
+      (declare (ignore err))
+      (assert (and (zerop code) (string= out "q1"))))
+    ;; Verify Guile Scheme natively reads wire S-expression without modification (if guile present)
+    (let ((guile (string-trim '(#\Space #\Newline)
+                              (nth-value 0 (uiop:run-program '("which" "guile") :output :string :ignore-error-status t)))))
+      (when (plusp (length guile))
+        (multiple-value-bind (out err code)
+            (uiop:run-program (list guile "-c"
+                                    (format nil "(call-with-input-string ~s (lambda (p) (let ((x (read p))) (display (list? x)))))" wire))
+                              :output :string :error-output :string :ignore-error-status t)
+          (declare (ignore err))
+          (assert (and (zerop code) (string= out "#t"))))))))
 
 (defun test-two-projects-visibility-and-provider-disclosure ()
   (let* ((dir (format nil "/tmp/cl-ag-kb-e1-~d-~d" (sb-posix:getpid) (random 1000000 (make-random-state t))))
-         (kb (cl-ag::open-kb-service dir :domain "corp" :use-vg nil))
-         (ctx-a-local (cl-ag::make-client-context :actor "alice" :project "proj-a" :domain "corp"
-                                                  :visibility :project :provider-disclosable nil))
-         (ctx-a-pub   (cl-ag::make-client-context :actor "alice" :project "proj-a" :domain "corp"
-                                                  :visibility :project :provider-disclosable t))
-         (ctx-a-prov  (cl-ag::make-client-context :actor "model" :project "proj-a" :domain "corp"
-                                                  :for-provider t))
-         (ctx-b       (cl-ag::make-client-context :actor "bob" :project "proj-b" :domain "corp")))
+         (kb (kb:open-service dir :domain "corp" :use-vg nil))
+         (ctx-a-local (kb:make-client-context :actor "alice" :project "proj-a" :domain "corp"
+                                              :visibility :project :provider-disclosable nil))
+         (ctx-a-pub   (kb:make-client-context :actor "alice" :project "proj-a" :domain "corp"
+                                              :visibility :project :provider-disclosable t))
+         (ctx-a-prov  (kb:make-client-context :actor "model" :project "proj-a" :domain "corp"
+                                              :for-provider t))
+         (ctx-b       (kb:make-client-context :actor "bob" :project "proj-b" :domain "corp")))
     (unwind-protect
-         (progn
-           ;; Record one local-only claim and one provider-disclosable claim in proj-a, and one in proj-b
-           (let ((r1 (cl-ag::kb-handle-request kb (obs-req "q1" "res-secret" "earl:outcome" "earl:failed") ctx-a-local))
-                 (r2 (cl-ag::kb-handle-request kb (obs-req "q2" "res-public" "earl:outcome" "earl:passed") ctx-a-pub))
-                 (r3 (cl-ag::kb-handle-request kb (obs-req "q3" "res-b" "earl:outcome" "earl:failed") ctx-b)))
-             (assert (integerp (gethash "revision" r1)))
-             (assert (integerp (gethash "revision" r2)))
-             (assert (integerp (gethash "revision" r3)))
-             ;; Local user in proj-a sees both proj-a claims (not proj-b)
-             (let* ((lu (cl-ag::kb-handle-request kb (cl-ag:json-object "v" 1 "op" "lookup" "request" "l1") ctx-a-local))
-                    (claims (cl-ag::json-get lu "data" "claims")))
-               (assert (= (length claims) 2)))
-             ;; Model provider in proj-a ONLY sees provider-disclosable claim (never infers from local user!)
-             (let* ((lu (cl-ag::kb-handle-request kb (cl-ag:json-object "v" 1 "op" "lookup" "request" "l2") ctx-a-prov))
-                    (claims (cl-ag::json-get lu "data" "claims")))
-               (assert (= (length claims) 1))
-               (assert (search "res-public" (gethash "subject" (aref claims 0)))))
-             ;; Aggregates (status) respect visibility too
-             (let ((st-local (cl-ag::kb-handle-request kb (cl-ag:json-object "v" 1 "op" "status" "request" "s1") ctx-a-local))
-                   (st-prov  (cl-ag::kb-handle-request kb (cl-ag:json-object "v" 1 "op" "status" "request" "s2") ctx-a-prov))
-                   (st-b     (cl-ag::kb-handle-request kb (cl-ag:json-object "v" 1 "op" "status" "request" "s3") ctx-b)))
-               (assert (= 2 (cl-ag::json-get st-local "data" "claimsCount")))
-               (assert (= 1 (cl-ag::json-get st-prov  "data" "claimsCount")))
-               (assert (= 1 (cl-ag::json-get st-b     "data" "claimsCount"))))
-             ;; Explain shows conclusion by default and expands premises/disputes on request
-             (let* ((cid (cl-ag::json-get r2 "data" "claim"))
-                    (ex0 (cl-ag::kb-handle-request kb (cl-ag:json-object "v" 1 "op" "explain" "request" "e0"
-                                                                         "data" (cl-ag:json-object "claim" cid "expand" nil))
-                                                   ctx-a-pub))
-                    (ex1 (cl-ag::kb-handle-request kb (cl-ag:json-object "v" 1 "op" "explain" "request" "e1"
-                                                                         "data" (cl-ag:json-object "claim" cid "expand" t))
-                                                   ctx-a-pub)))
-               (assert (null (cl-ag::json-get ex0 "data" "premises")))
-               (assert (vectorp (cl-ag::json-get ex1 "data" "premises"))))
-             ;; Explain enforces visibility (proj-b cannot explain proj-a claim)
-             (let* ((cid (cl-ag::json-get r2 "data" "claim"))
-                    (exb (cl-ag::kb-handle-request kb (cl-ag:json-object "v" 1 "op" "explain" "request" "eb"
-                                                                         "data" (cl-ag:json-object "claim" cid))
-                                                   ctx-b)))
-               (assert (equal "invalid" (cl-ag::json-get exb "error" "code"))))))
-      (cl-ag::close-kb-service kb)
+         (let ((r1 (kb:observe kb ctx-a-local :request "q1" :attempt "a1" :subject "res-secret"
+                               :predicate "earl:outcome" :object "earl:failed"
+                               :source "f1" :revision "rev1" :environment "env1"))
+               (r2 (kb:observe kb ctx-a-pub :request "q2" :attempt "a1" :subject "res-public"
+                               :predicate "earl:outcome" :object "earl:passed"
+                               :source "f1" :revision "rev1" :environment "env1"))
+               (r3 (kb:observe kb ctx-b :request "q3" :attempt "a1" :subject "res-b"
+                               :predicate "earl:outcome" :object "earl:failed"
+                               :source "f1" :revision "rev1" :environment "env1")))
+           (assert (integerp (getf r1 :revision)))
+           (assert (integerp (getf r2 :revision)))
+           (assert (integerp (getf r3 :revision)))
+           ;; Local user in proj-a sees both proj-a claims (not proj-b)
+           (let ((lu (kb:lookup kb ctx-a-local :request "l1")))
+             (assert (= (length (getf (getf lu :data) :claims)) 2)))
+           ;; Model provider in proj-a ONLY sees provider-disclosable claim
+           (let* ((lu (kb:lookup kb ctx-a-prov :request "l2"))
+                  (claims (getf (getf lu :data) :claims)))
+             (assert (= (length claims) 1))
+             (assert (search "res-public" (getf (first claims) :subject))))
+           ;; Aggregates (kb:status) respect visibility too
+           (assert (= 2 (getf (getf (kb:status kb ctx-a-local :request "s1") :data) :claims-count)))
+           (assert (= 1 (getf (getf (kb:status kb ctx-a-prov  :request "s2") :data) :claims-count)))
+           (assert (= 1 (getf (getf (kb:status kb ctx-b       :request "s3") :data) :claims-count)))
+           ;; Explain shows conclusion by default and expands premises/disputes on request
+           (let* ((cid (getf (getf r2 :data) :claim))
+                  (ex0 (kb:explain kb ctx-a-pub :request "e0" :claim cid :expand nil))
+                  (ex1 (kb:explain kb ctx-a-pub :request "e1" :claim cid :expand t))
+                  (exb (kb:explain kb ctx-b     :request "eb" :claim cid)))
+             (assert (not (getf (getf ex0 :data) :expanded)))
+             (assert (getf (getf ex1 :data) :expanded))
+             (assert (eq :invalid (getf (getf exb :error) :code)))))
+      (kb:close-service kb)
       (ignore-errors (uiop:delete-directory-tree (uiop:ensure-directory-pathname dir) :validate t)))))
 
 (defun test-dedup-conflict-cursor-restart-and-backup ()
   (let* ((dir (format nil "/tmp/cl-ag-kb-e2-~d-~d" (sb-posix:getpid) (random 1000000 (make-random-state t))))
          (bak (format nil "~a-bak" dir))
          (restored (format nil "~a-restored" dir))
-         (ctx (cl-ag::make-client-context :actor "agent1" :project "p1" :provider-disclosable t)))
+         (ctx (kb:make-client-context :actor "agent1" :project "p1" :provider-disclosable t)))
     (unwind-protect
-         (let ((kb (cl-ag::open-kb-service dir :use-vg nil)))
-           ;; Same timestamp on multiple observations -> strictly monotonic seq with zero gaps
-           (let* ((r1 (cl-ag::kb-handle-request kb (obs-req "q1" "res1" "earl:outcome" "earl:failed"
-                                                            :at "2026-12-16T10:00:00Z") ctx))
-                  ;; Duplicate delivery (crash after commit before reply) returns exact original reply
-                  (r1-dup (cl-ag::kb-handle-request kb (obs-req "q1" "res1" "earl:outcome" "earl:failed"
-                                                                :at "2026-12-16T10:00:00Z") ctx))
-                  ;; Same request ID with different payload returns conflict!
-                  (r1-bad (cl-ag::kb-handle-request kb (obs-req "q1" "res1" "earl:outcome" "earl:passed"
-                                                                :at "2026-12-16T10:00:00Z") ctx))
-                  ;; Second observation at identical timestamp
-                  (r2 (cl-ag::kb-handle-request kb (obs-req "q2" "res2" "earl:outcome" "earl:passed"
-                                                            :at "2026-12-16T10:00:00Z") ctx))
-                  (c2-id (cl-ag::json-get r2 "data" "claim"))
-                  ;; Retract c2
-                  (r3 (cl-ag::kb-handle-request kb (cl-ag:json-object "v" 1 "op" "retract" "request" "q3"
-                                                                      "data" (cl-ag:json-object "claim" c2-id "reason" "stale"))
-                                                ctx)))
-             (assert (= (gethash "revision" r1) (gethash "revision" r1-dup)))
-             (assert (string= (cl-ag::json-get r1 "data" "claim") (cl-ag::json-get r1-dup "data" "claim")))
-             (assert (equal "conflict" (cl-ag::json-get r1-bad "error" "code")))
-             (assert (= (gethash "revision" r2) (1+ (gethash "revision" r1))))
-             (assert (= (gethash "revision" r3) (1+ (gethash "revision" r2))))
+         (let ((kb (kb:open-service dir :use-vg nil)))
+           (let* ((r1 (kb:handle-request kb (obs-sexp "q1" "res1" "earl:outcome" "earl:failed") ctx))
+                  (r1-dup (kb:handle-request kb (obs-sexp "q1" "res1" "earl:outcome" "earl:failed") ctx))
+                  (r1-bad (kb:handle-request kb (obs-sexp "q1" "res1" "earl:outcome" "earl:passed") ctx))
+                  (r2 (kb:handle-request kb (obs-sexp "q2" "res2" "earl:outcome" "earl:passed") ctx))
+                  (c2-id (getf (getf r2 :data) :claim))
+                  (r3 (kb:retract kb ctx :request "q3" :claim c2-id :reason "stale")))
+             (assert (= (getf r1 :revision) (getf r1-dup :revision)))
+             (assert (string= (getf (getf r1 :data) :claim) (getf (getf r1-dup :data) :claim)))
+             (assert (eq :conflict (getf (getf r1-bad :error) :code)))
+             (assert (= (getf r2 :revision) (1+ (getf r1 :revision))))
+             (assert (= (getf r3 :revision) (1+ (getf r2 :revision))))
              ;; Paginate changes with limit=1 across observe, observe, retract -> zero gaps
-             (let* ((p1 (cl-ag::kb-handle-request kb (cl-ag:json-object "v" 1 "op" "changes" "request" "ch1"
-                                                                        "data" (cl-ag:json-object "since" 0 "limit" 1)) ctx))
-                    (cur1 (cl-ag::json-get p1 "data" "nextCursor"))
-                    (p2 (cl-ag::kb-handle-request kb (cl-ag:json-object "v" 1 "op" "changes" "request" "ch2"
-                                                                        "data" (cl-ag:json-object "since" cur1 "limit" 1)) ctx))
-                    (cur2 (cl-ag::json-get p2 "data" "nextCursor"))
-                    (p3 (cl-ag::kb-handle-request kb (cl-ag:json-object "v" 1 "op" "changes" "request" "ch3"
-                                                                        "data" (cl-ag:json-object "since" cur2 "limit" 1)) ctx)))
-               (assert (= 1 (gethash "seq" (aref (cl-ag::json-get p1 "data" "events") 0))))
-               (assert (= 2 (gethash "seq" (aref (cl-ag::json-get p2 "data" "events") 0))))
-               (assert (= 3 (gethash "seq" (aref (cl-ag::json-get p3 "data" "events") 0))))
-               (assert (string= "retract" (gethash "op" (aref (cl-ag::json-get p3 "data" "events") 0))))))
-           ;; Backup before close
-           (cl-ag::kb-backup kb bak)
-           (cl-ag::close-kb-service kb)
-           ;; Reopen same store -> dedup and seq persist cleanly across restart!
-           (let ((kb2 (cl-ag::open-kb-service dir :use-vg nil)))
+             (let* ((p1 (kb:changes kb ctx :request "ch1" :since 0 :limit 1))
+                    (cur1 (getf (getf p1 :data) :next-cursor))
+                    (p2 (kb:changes kb ctx :request "ch2" :since cur1 :limit 1))
+                    (cur2 (getf (getf p2 :data) :next-cursor))
+                    (p3 (kb:changes kb ctx :request "ch3" :since cur2 :limit 1)))
+               (assert (= 1 (getf (first (getf (getf p1 :data) :events)) :seq)))
+               (assert (= 2 (getf (first (getf (getf p2 :data) :events)) :seq)))
+               (assert (= 3 (getf (first (getf (getf p3 :data) :events)) :seq)))
+               (assert (eq :retract (getf (first (getf (getf p3 :data) :events)) :op)))))
+           (kb:backup kb bak)
+           (kb:close-service kb)
+           ;; Reopen same store -> dedup & seq persist cleanly across restart
+           (let ((kb2 (kb:open-service dir :use-vg nil)))
              (unwind-protect
-                  (let* ((r-again (cl-ag::kb-handle-request kb2 (obs-req "q1" "res1" "earl:outcome" "earl:failed"
-                                                                         :at "2026-12-16T10:00:00Z") ctx))
-                         (r4 (cl-ag::kb-handle-request kb2 (obs-req "q4" "res4" "earl:outcome" "earl:passed") ctx)))
-                    (assert (= 1 (gethash "revision" r-again)))
-                    (assert (= 4 (gethash "revision" r4)))
-                    ;; Expire history <= 2 -> cursor since=0 signals cursor_expired with snapshot
-                    (cl-ag::kb-expire-history-before kb2 2)
-                    (let ((exp (cl-ag::kb-handle-request kb2 (cl-ag:json-object "v" 1 "op" "changes" "request" "che"
-                                                                                "data" (cl-ag:json-object "since" 0)) ctx)))
-                      (assert (equal "cursor_expired" (cl-ag::json-get exp "error" "code")))
-                      (assert (= 4 (cl-ag::json-get exp "data" "snapshotSeq")))
-                      (assert (= 2 (length (cl-ag::json-get exp "data" "claims"))))))
-               (cl-ag::close-kb-service kb2)))
-           ;; Restore from backup into brand new directory
-           (let ((kb3 (cl-ag::kb-restore bak restored :use-vg nil)))
+                  (let* ((r-again (kb:handle-request kb2 (obs-sexp "q1" "res1" "earl:outcome" "earl:failed") ctx))
+                         (r4 (kb:handle-request kb2 (obs-sexp "q4" "res4" "earl:outcome" "earl:passed") ctx)))
+                    (assert (= 1 (getf r-again :revision)))
+                    (assert (= 4 (getf r4 :revision)))
+                    (kb:expire-history-before kb2 2)
+                    (let ((exp (kb:changes kb2 ctx :request "che" :since 0)))
+                      (assert (eq :cursor-expired (getf (getf exp :error) :code)))
+                      (assert (= 4 (getf (getf exp :data) :snapshot-seq)))
+                      (assert (= 2 (length (getf (getf exp :data) :claims))))))
+               (kb:close-service kb2)))
+           ;; Restore from backup
+           (let ((kb3 (kb:restore bak restored :use-vg nil)))
              (unwind-protect
-                  (let ((st (cl-ag::kb-handle-request kb3 (cl-ag:json-object "v" 1 "op" "status" "request" "sr") ctx)))
-                    (assert (= 3 (cl-ag::json-get st "data" "seq")))
-                    (assert (= 1 (cl-ag::json-get st "data" "claimsCount")))) ; res1 active, res2 retracted
-               (cl-ag::close-kb-service kb3))))
+                  (let ((st (kb:status kb3 ctx :request "sr")))
+                    (assert (= 3 (getf (getf st :data) :seq)))
+                    (assert (= 1 (getf (getf st :data) :claims-count))))
+               (kb:close-service kb3))))
       (dolist (p (list dir bak restored))
         (ignore-errors (uiop:delete-directory-tree (uiop:ensure-directory-pathname p) :validate t))))))
 
-(defun test-socket-claims-reports-and-offline-queue ()
+(defun test-sexp-socket-claims-reports-and-offline-queue ()
   (let* ((dir (format nil "/tmp/cl-ag-kb-e3-~d-~d" (sb-posix:getpid) (random 1000000 (make-random-state t))))
          (qpath (format nil "~a/offline.sexp" dir))
-         (kb (cl-ag::open-kb-service dir :use-vg nil))
-         (ctx (cl-ag::make-client-context :actor "worker1" :project "p1" :provider-disclosable t))
-         (sock (cl-ag::start-kb-socket-server kb :default-context ctx)))
+         (kb (kb:open-service dir :use-vg nil))
+         (ctx (kb:make-client-context :actor "worker1" :project "p1" :provider-disclosable t))
+         (sock (kb:start-socket-server kb :default-context ctx)))
     (unwind-protect
          (progn
-           ;; Claim work atomically over Unix domain socket
-           (let* ((c1 (cl-ag::kb-socket-call
-                       sock (cl-ag:json-object "v" 1 "op" "claim" "request" "cl1"
-                                               "data" (cl-ag:json-object "workId" "t1" "attempt" "a1"
-                                                                         "run" "r1" "inputDigest" "dig1" "check" "fixture-build"
-                                                                         "runBudget" (cl-ag:json-object "calls" 2 "usd" 1.0)
-                                                                         "budget" (cl-ag:json-object "reserveCalls" 1 "reserveUsd" 0.25)))))
-                  ;; Second exclusive owner racing for t1 gets conflict!
-                  (c2 (cl-ag::kb-socket-call
-                       sock (cl-ag:json-object "v" 1 "op" "claim" "request" "cl2"
-                                               "data" (cl-ag:json-object "workId" "t1" "attempt" "a2" "run" "r1"))))
-                  ;; Intentional replication with distinct attempt ID succeeds!
-                  (c3 (cl-ag::kb-socket-call
-                       sock (cl-ag:json-object "v" 1 "op" "claim" "request" "cl3"
-                                               "data" (cl-ag:json-object "workId" "t1" "attempt" "a3" "run" "r1"
-                                                                         "replicate" t))))
-                  ;; Wrong expectedVersion on report is rejected as stale conflict!
-                  (bad-rep (cl-ag::kb-socket-call
-                            sock (cl-ag:json-object "v" 1 "op" "report" "request" "rp0"
-                                                    "data" (cl-ag:json-object "attempt" "a1" "expectedVersion" 99 "status" "completed"))))
-                  ;; Matching expectedVersion succeeds and separates job status from hypothesis truth!
-                  (ok-rep (cl-ag::kb-socket-call
-                           sock (cl-ag:json-object "v" 1 "op" "report" "request" "rp1"
-                                                   "data" (cl-ag:json-object "attempt" "a1" "expectedVersion" 1
-                                                                             "status" "completed" "hypothesisTruth" "refuted"
-                                                                             "calls" 1 "usd" 0.1)))))
-             (assert (string= "a1" (cl-ag::json-get c1 "data" "attempt")))
-             (assert (equal "conflict" (cl-ag::json-get c2 "error" "code")))
-             (assert (string= "a3" (cl-ag::json-get c3 "data" "attempt")))
-             (assert (equal "conflict" (cl-ag::json-get bad-rep "error" "code")))
-             (assert (string= "refuted" (cl-ag::json-get ok-rep "data" "hypothesisTruth"))))
-           ;; Offline queue: when KB is offline, observations queue locally & claim is refused (stale view)
-           (let ((oq (cl-ag::open-kb-offline-queue qpath)))
-             (let ((q-obs (cl-ag::kb-client-request nil (obs-req "oq1" "offline-res" "earl:outcome" "earl:failed")
-                                                    ctx :offline-queue oq))
-                   (q-clm (cl-ag::kb-client-request nil (cl-ag:json-object "v" 1 "op" "claim" "request" "oq2"
-                                                                           "data" (cl-ag:json-object "workId" "t2"))
-                                                    ctx :offline-queue oq)))
-               (assert (gethash "queued" q-obs))
-               (assert (gethash "stale" q-obs))
-               (assert (equal "unavailable" (cl-ag::json-get q-clm "error" "code")))
-               (assert (gethash "stale" q-clm)))
-             ;; Flush once KB is online -> replays observation and clears stale flag
-             (assert (= 1 (cl-ag::kb-flush-offline-queue oq sock ctx)))
-             (assert (not (cl-ag::kb-queue-stale-p oq)))))
-      (cl-ag::close-kb-service kb)
+           ;; Claim work atomically over pure S-expression Unix domain socket
+           (let* ((c1 (kb:socket-call
+                       sock '(:v 1 :op :claim :request "cl1"
+                              :data (:work-id "t1" :attempt "a1" :run "r1"
+                                     :input-digest "dig1" :check "fixture-build"
+                                     :run-budget (:calls 2 :usd 1.0)
+                                     :budget (:reserve-calls 1 :reserve-usd 0.25)))))
+                  (c2 (kb:socket-call
+                       sock '(:v 1 :op :claim :request "cl2"
+                              :data (:work-id "t1" :attempt "a2" :run "r1"))))
+                  (c3 (kb:socket-call
+                       sock '(:v 1 :op :claim :request "cl3"
+                              :data (:work-id "t1" :attempt "a3" :run "r1" :replicate t))))
+                  (bad-rep (kb:socket-call
+                            sock '(:v 1 :op :report :request "rp0"
+                                   :data (:attempt "a1" :expected-version 99 :status :completed))))
+                  (ok-rep (kb:socket-call
+                           sock '(:v 1 :op :report :request "rp1"
+                                  :data (:attempt "a1" :expected-version 1 :status :completed
+                                         :hypothesis-truth "refuted" :calls 1 :usd 0.1)))))
+             (assert (string= "a1" (getf (getf c1 :data) :attempt)))
+             (assert (eq :conflict (getf (getf c2 :error) :code)))
+             (assert (string= "a3" (getf (getf c3 :data) :attempt)))
+             (assert (eq :conflict (getf (getf bad-rep :error) :code)))
+             (assert (string= "refuted" (getf (getf ok-rep :data) :hypothesis-truth))))
+           ;; Offline queue: queues pure S-expressions, marks stale, blocks claim until flushed
+           (let ((oq (kb:open-offline-queue qpath)))
+             (let ((q-obs (kb:client-request nil (obs-sexp "oq1" "offline-res" "earl:outcome" "earl:failed")
+                                             ctx :offline-queue oq))
+                   (q-clm (kb:client-request nil '(:v 1 :op :claim :request "oq2" :data (:work-id "t2"))
+                                             ctx :offline-queue oq)))
+               (assert (getf q-obs :queued))
+               (assert (getf q-obs :stale))
+               (assert (eq :unavailable (getf (getf q-clm :error) :code)))
+               (assert (getf q-clm :stale)))
+             (assert (= 1 (kb:flush-offline-queue oq sock ctx)))
+             (assert (not (kb:queue-stale-p oq)))))
+      (kb:close-service kb)
       (ignore-errors (uiop:delete-directory-tree (uiop:ensure-directory-pathname dir) :validate t)))))
 
 (defun run-kb-tests ()
+  (test-sexp-wire-safety-and-cross-lisp-interop)
   (test-two-projects-visibility-and-provider-disclosure)
   (test-dedup-conflict-cursor-restart-and-backup)
-  (test-socket-claims-reports-and-offline-queue)
-  (format t "PASS: all Ticket E KB service checks.~%")
+  (test-sexp-socket-claims-reports-and-offline-queue)
+  (format t "PASS: all Ticket E S-expression KB service & cross-Lisp wire checks.~%")
   t)
 
 (run-kb-tests)

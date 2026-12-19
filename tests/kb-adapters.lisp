@@ -7,13 +7,10 @@
 (unless (asdf:find-system :cl-ag nil)
   (asdf:load-asd (truename (merge-pathnames "../cl-ag.asd" *load-truename*))))
 (asdf:load-system :cl-ag)
-(dolist (f '("../src/knowledge-contract.lisp" "../src/kb.lisp" "../src/kb-rules.lisp"
-             "../src/kb-code.lisp" "../src/kb-org.lisp" "../src/kb-context.lisp"))
-  (load (truename (merge-pathnames f *load-truename*))))
 
 (defpackage #:cl-ag-adapters-tests
   (:use #:cl #:test-support)
-  (:local-nicknames (#:json #:com.inuoe.jzon))
+  (:local-nicknames (#:kb #:cl-ag-kb))
   (:documentation "Standalone tests for Ticket I (I1 code/graphify, I2 org, I3 selective context)."))
 
 (in-package #:cl-ag-adapters-tests)
@@ -91,26 +88,26 @@ Should never be traversed or read!
              (assert (some (lambda (p) (search "private" p)) (getf imp :skipped-paths)))
              ;; Open action recorded as metadata, ZERO jobs/attempts created!
              (assert (= (getf imp :open-actions) 1))
-             (assert (zerop (hash-table-count (cl-ag::kb-attempts kb))))
+             (assert (zerop (hash-table-count (kb:service-attempts kb))))
              ;; Excluded link target was NOT imported
              (maphash (lambda (id c)
                         (declare (ignore id))
                         (let ((o (getf c :object)))
-                          (when (cl-ag::typed-literal-p o)
+                          (when (cl-ag:typed-literal-p o)
                             (assert (null (search "secret.org" (princ-to-string (getf o :value))))))))
-                      (cl-ag::kb-claims kb)))
+                      (kb:service-claims kb)))
            ;; Simulate moved page: move notes/arch.org -> moved/arch.org keeping :ID: design-001
            (ensure-directories-exist (format nil "~a/moved/arch.org" wiki))
            (uiop:copy-file (format nil "~a/notes/arch.org" wiki) (format nil "~a/moved/arch.org" wiki))
            (delete-file (format nil "~a/notes/arch.org" wiki))
-           (cl-ag::import-org-directory kb ctx wiki :revision "v2")
+           (cl-ag:import-org-directory kb ctx wiki :revision "v2")
            ;; Stable node IRI design-001 preserved across move!
            (let ((found-stable nil))
              (maphash (lambda (id c)
                         (declare (ignore id))
                         (when (string= (getf c :subject) "urn:cl-ag:org:node:design-001")
                           (setf found-stable t)))
-                      (cl-ag::kb-claims kb))
+                      (kb:service-claims kb))
              (assert found-stable))
            ;; Reviewable publication preview does NOT write back and deduplicates against existing text!
            (let* ((p1 (cl-ag::preview-org-publication kb ctx :existing-org-text ""))
@@ -133,69 +130,59 @@ Should never be traversed or read!
     (unwind-protect
          (progn
            ;; Seed facts: observed measurement, local-only secret fact, disputed outcome, and inferred conclusion
-           (cl-ag::kb-handle-request kb (cl-ag:json-object "v" 1 "op" "observe" "request" "q1"
-                                                           "data" (cl-ag:json-object "attempt" "a1" "subject" "urn:art:r1"
-                                                                                     "predicate" "prov:wasGeneratedBy" "object" "urn:prod:1"
-                                                                                     "source" "ver1" "revision" "r1" "environment" "env1"
-                                                                                     "at" "2026-12-16T10:00:00Z")) ctx-pub)
-           (cl-ag::kb-handle-request kb (cl-ag:json-object "v" 1 "op" "observe" "request" "q2"
-                                                           "data" (cl-ag:json-object "attempt" "a1" "subject" "urn:cons:c1"
-                                                                                     "predicate" "prov:used" "object" "urn:art:r1"
-                                                                                     "source" "ver1" "revision" "r1" "environment" "env1"
-                                                                                     "at" "2026-12-16T10:00:00Z")) ctx-pub)
+           (kb:observe kb ctx-pub :request "q1" :attempt "a1" :subject "urn:art:r1"
+                       :predicate "prov:wasGeneratedBy" :object "urn:prod:1"
+                       :source "ver1" :revision "r1" :environment "env1" :at "2026-12-16T10:00:00Z")
+           (kb:observe kb ctx-pub :request "q2" :attempt "a1" :subject "urn:cons:c1"
+                       :predicate "prov:used" :object "urn:art:r1"
+                       :source "ver1" :revision "r1" :environment "env1" :at "2026-12-16T10:00:00Z")
            ;; Local-only fact MUST be omitted for provider context!
-           (cl-ag::kb-handle-request kb (cl-ag:json-object "v" 1 "op" "observe" "request" "q-sec"
-                                                           "data" (cl-ag:json-object "attempt" "a1" "subject" "urn:internal:secret"
-                                                                                     "predicate" "earl:outcome" "object" "earl:failed"
-                                                                                     "source" "local" "revision" "r1" "environment" "env1"
-                                                                                     "at" "2026-12-16T10:00:00Z")) ctx-local)
-           ;; Derive inferred conclusion via rule
-           (cl-ag::propose-and-admit-rule
+           (kb:observe kb ctx-local :request "q-sec" :attempt "a1" :subject "urn:internal:secret"
+                       :predicate "earl:outcome" :object "earl:failed"
+                       :source "local" :revision "r1" :environment "env1" :at "2026-12-16T10:00:00Z")
+           ;; Derive inferred conclusion via pure S-expression rule
+           (cl-ag:propose-and-admit-rule
             eng
-            "{\"id\":\"comm\",\"version\":1,\"head\":[\"prov:wasInformedBy\",\"?b\",\"?a\"],\"body\":[[\"prov:used\",\"?b\",\"?x\"],[\"prov:wasGeneratedBy\",\"?x\",\"?a\"]]}"
+            '(:id "comm" :version 1
+              :head ("prov:wasInformedBy" "?b" "?a")
+              :body (("prov:used" "?b" "?x") ("prov:wasGeneratedBy" "?x" "?a")))
             :scope "p1" :rationale "provenance")
            ;; Create a dispute on urn:res:disp
-           (cl-ag::kb-handle-request kb (cl-ag:json-object "v" 1 "op" "observe" "request" "qd1"
-                                                           "data" (cl-ag:json-object "attempt" "a1" "subject" "urn:res:disp"
-                                                                                     "predicate" "earl:outcome" "object" "earl:failed"
-                                                                                     "source" "v1" "revision" "r1" "environment" "env1"
-                                                                                     "at" "2026-12-16T10:00:00Z")) ctx-pub)
-           (cl-ag::kb-handle-request kb (cl-ag:json-object "v" 1 "op" "observe" "request" "qd2"
-                                                           "data" (cl-ag:json-object "attempt" "a2" "subject" "urn:res:disp"
-                                                                                     "predicate" "earl:outcome" "object" "earl:passed"
-                                                                                     "source" "v2" "revision" "r1" "environment" "env1"
-                                                                                     "at" "2026-12-16T10:00:00Z")) ctx-pub)
+           (kb:observe kb ctx-pub :request "qd1" :attempt "a1" :subject "urn:res:disp"
+                       :predicate "earl:outcome" :object "earl:failed"
+                       :source "v1" :revision "r1" :environment "env1" :at "2026-12-16T10:00:00Z")
+           (kb:observe kb ctx-pub :request "qd2" :attempt "a2" :subject "urn:res:disp"
+                       :predicate "earl:outcome" :object "earl:passed"
+                       :source "v2" :revision "r1" :environment "env1" :at "2026-12-16T10:00:00Z")
            ;; 1. Provider context omits local-only secret, marks disputed items, respects 512 token cap
-           (let ((pkt (cl-ag::build-context-packet kb ctx-prov :max-tokens 512)))
+           (let ((pkt (cl-ag:build-context-packet kb ctx-prov :max-tokens 512)))
              (assert (<= (getf pkt :estimated-tokens) 512))
              (assert (null (search "urn:internal:secret" (getf pkt :text))))
              (assert (search "[DISPUTED]" (getf pkt :text)))
              (assert (search "prov:wasInformedBy" (getf pkt :text))))
            ;; 2. Blind reviewer BEFORE first submission sees measurements, WITHHOLDS inferred peer conclusions!
-           (let ((blind (cl-ag::build-context-packet kb ctx-prov :blind-reviewer t :first-submission-done-p nil))
-                 (after (cl-ag::build-context-packet kb ctx-prov :blind-reviewer t :first-submission-done-p t)))
+           (let ((blind (cl-ag:build-context-packet kb ctx-prov :blind-reviewer t :first-submission-done-p nil))
+                 (after (cl-ag:build-context-packet kb ctx-prov :blind-reviewer t :first-submission-done-p t)))
              (assert (search "BLIND REVIEW" (getf blind :text)))
              (assert (null (search "prov:wasInformedBy" (getf blind :text))))
              (assert (search "prov:used" (getf blind :text)))
              ;; After first submission, peer conclusions become visible!
              (assert (search "prov:wasInformedBy" (getf after :text))))
            ;; 3. Disallowed domain receives empty context!
-           (let ((other (cl-ag::build-context-packet kb ctx-other-dom)))
+           (let ((other (cl-ag:build-context-packet kb ctx-other-dom)))
              (assert (null (getf other :included-ids))))
            ;; 4. Tight token budget truncates cleanly and returns :more-ids!
-           (let ((tiny (cl-ag::build-context-packet kb ctx-prov :max-tokens 40)))
+           (let ((tiny (cl-ag:build-context-packet kb ctx-prov :max-tokens 40)))
              (assert (<= (getf tiny :estimated-tokens) 40))
              (assert (plusp (length (getf tiny :more-ids)))))
            ;; 5. Change-cursor delta detects new facts added during disconnect
-           (let* ((seq-before (cl-ag::kb-seq kb))
-                  (no-change (cl-ag::context-delta-since kb ctx-prov seq-before)))
+           (let* ((seq-before (kb:service-seq kb))
+                  (no-change (cl-ag:context-delta-since kb ctx-prov seq-before)))
              (assert (not (getf no-change :changed-p)))
-             (cl-ag::kb-handle-request kb (cl-ag:json-object "v" 1 "op" "observe" "request" "q-after"
-                                                             "data" (cl-ag:json-object "attempt" "a3" "subject" "urn:res:new"
-                                                                                       "predicate" "earl:outcome" "object" "earl:passed"
-                                                                                       "source" "v3" "revision" "r2" "environment" "env1"
-                                                                                       "at" "2026-12-16T10:05:00Z")) ctx-pub)
-             (let ((delta (cl-ag::context-delta-since kb ctx-prov seq-before)))
+             (kb:observe kb ctx-pub :request "q-after" :attempt "a3" :subject "urn:res:new"
+                         :predicate "earl:outcome" :object "earl:passed"
+                         :source "v3" :revision "r2" :environment "env1" :at "2026-12-16T10:05:00Z")
+             (let ((delta (cl-ag:context-delta-since kb ctx-prov seq-before)))
                (assert (getf delta :changed-p))
                (assert (search "urn:res:new" (getf delta :text))))))
       (cl-ag::close-kb-service kb)

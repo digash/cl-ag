@@ -10,6 +10,7 @@
 (defpackage #:cl-ag-e2e-tests
   (:use #:cl #:test-support #:cl-ag-eval)
   (:local-nicknames (#:json #:com.inuoe.jzon)
+                    (#:kb #:cl-ag-kb)
                     (#:bt #:bordeaux-threads))
   (:documentation "End-to-end integration tests for Tickets D, G, and J with mock providers and real VivaceGraph 5.1.0."))
 
@@ -214,7 +215,7 @@
                                                   :checks '("lint") :mode :read-only :llm unrelated-llm))
                   (r-unrel (cl-ag:wait-for-job mgr (getf j-unrel :job-id))))
              (assert (string= (getf esc :key) "dec-abi-v3@rev-c1"))
-             (assert (null (gethash "transcript" (getf esc :json))))
+             (assert (null (getf esc :transcript)))
              (assert (eq (getf r-unrel :status) :completed)))
 
            ;; 5. Race two owners for an exclusive attempt + restart persistence check

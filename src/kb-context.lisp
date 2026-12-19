@@ -19,9 +19,9 @@
     (maphash (lambda (wid w)
                (declare (ignore wid))
                (when (and (member claim-id (getf w :claims) :test #'string=)
-                          (item-visible-p w ctx))
+                          (kb:item-visible-p w ctx))
                  (setf found t)))
-             (kb-disputes kb))
+             (kb:service-disputes kb))
     found))
 
 (defun format-context-claim-line (c disputed-p)
@@ -64,14 +64,14 @@ Enforces:
          (included-ids nil)
          (more-ids nil)
          (seq 0))
-    (bt:with-lock-held ((kb-lock kb))
-      (setf seq (kb-seq kb))
+    (bt:with-lock-held ((kb:service-lock kb))
+      (setf seq (kb:service-seq kb))
       ;; Collect visible claims
-      (dolist (cid (kb-claim-order kb))
-        (let ((c (gethash cid (kb-claims kb))))
+      (dolist (cid (kb:service-claim-order kb))
+        (let ((c (gethash cid (kb:service-claims kb))))
           (when (and c
                      (not (getf c :retracted-p))
-                     (item-visible-p c ctx)
+                     (kb:item-visible-p c ctx)
                      (or (null subject-filter)
                          (search subject-filter (getf c :subject))))
             ;; Blind reviewer withholds peer inferred conclusions until first submission!
@@ -91,7 +91,7 @@ Enforces:
       ;; Collect visible attempts: work in progress + failed approaches
       (maphash (lambda (aid att)
                  (declare (ignore aid))
-                 (when (item-visible-p att ctx)
+                 (when (kb:item-visible-p att ctx)
                    (case (getf att :status)
                      (:active
                       (push (cons (getf att :id)
@@ -116,7 +116,7 @@ Enforces:
                                             (getf att :id) (getf att :work-id)
                                             (single-line-preview (or (getf att :result) "") 64)))
                               failed))))))
-               (kb-attempts kb)))
+               (kb:service-attempts kb)))
     ;; Assemble bounded packet strictly within char-budget, prioritizing disputes -> failed -> wip -> facts
     (let ((out (make-string-output-stream))
           (used-chars 0))
@@ -155,23 +155,21 @@ Enforces:
                                                   blind-reviewer first-submission-done-p)
   "Check KB's change cursor since SINCE-SEQ and return a refreshed context packet only when
 relevant visible changes occurred (or resync packet on cursor expiry)."
-  (let* ((ch (kb-handle-request kb
-                                (json-object "v" 1 "op" "changes"
-                                             "request" (format nil "ctx-delta-~d-~d" since-seq (get-universal-time))
-                                             "data" (json-object "since" since-seq "limit" 50))
-                                ctx))
-         (err-code (json-get ch "error" "code"))
-         (events (json-get ch "data" "events")))
+  (let* ((ch (kb:changes kb ctx
+                         :request (format nil "ctx-delta-~d-~d" since-seq (get-universal-time))
+                         :since since-seq :limit 50))
+         (err-code (getf (getf ch :error) :code))
+         (events (getf (getf ch :data) :events)))
     (cond
-      ((equal err-code "cursor_expired")
+      ((eq err-code :cursor-expired)
        (let ((pkt (build-context-packet kb ctx :max-tokens max-tokens
                                         :blind-reviewer blind-reviewer
                                         :first-submission-done-p first-submission-done-p)))
          (append pkt (list :resynced-p t :changed-p t))))
-      ((and (vectorp events) (plusp (length events)))
+      ((plusp (length events))
        (let ((pkt (build-context-packet kb ctx :max-tokens max-tokens
                                         :blind-reviewer blind-reviewer
                                         :first-submission-done-p first-submission-done-p)))
          (append pkt (list :changed-p t :event-count (length events)))))
       (t
-       (list :changed-p nil :seq (or (json-get ch "data" "latestSeq") since-seq))))))
+       (list :changed-p nil :seq (or (getf (getf ch :data) :latest-seq) since-seq))))))

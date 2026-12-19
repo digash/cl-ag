@@ -246,7 +246,7 @@ Never mutates BASE-CLAIMS or any live KB state!"
                (declare (ignore id))
                (unless (eq (getf c :standing) :inferred)
                  (push c out)))
-             (kb-claims kb))
+             (kb:service-claims kb))
     out))
 
 (defun revise-kb-beliefs (engine)
@@ -256,7 +256,7 @@ competing reports, witnesses, historical proofs, and independently supported con
 Returns plist (:derived :withdrawn :disputes :active-claims)."
   (let ((kb (re-kb engine)))
     (bt:with-lock-held ((re-lock engine))
-      (bt:with-lock-held ((kb-lock kb))
+      (bt:with-lock-held ((kb:service-lock kb))
         (let* ((base-claims (snapshot-base-claims kb))
                (active-rules (loop for r being the hash-values of (re-rules engine)
                                    when (eq (getf r :status) :active)
@@ -265,7 +265,7 @@ Returns plist (:derived :withdrawn :disputes :active-claims)."
                (direct-witnesses (check-integrity-constraints engine base-claims))
                (disputed-ids (make-hash-table :test #'equal)))
           (dolist (w direct-witnesses)
-            (setf (gethash (getf w :id) (kb-disputes kb)) w)
+            (setf (gethash (getf w :id) (kb:service-disputes kb)) w)
             (dolist (cid (getf w :claims))
               (setf (gethash cid disputed-ids) t)))
           ;; Mark disputed base claims as withdrawn from default reasoning (NEVER deleted!)
@@ -278,7 +278,7 @@ Returns plist (:derived :withdrawn :disputes :active-claims)."
             ;; Second pass: check indirect conflicts introduced by derived conclusions
             (let ((all-witnesses (check-integrity-constraints engine closure)))
               (dolist (w all-witnesses)
-                (setf (gethash (getf w :id) (kb-disputes kb)) w)
+                (setf (gethash (getf w :id) (kb:service-disputes kb)) w)
                 (dolist (cid (getf w :claims))
                   (setf (gethash cid disputed-ids) t)))
               ;; Withdraw any derived claims involved in indirect conflicts
@@ -292,14 +292,14 @@ Returns plist (:derived :withdrawn :disputes :active-claims)."
                     (withdrawn-count 0))
                 (dolist (dc derived)
                   (setf (gethash (getf dc :id) live-inf-ids) dc)
-                  (let ((existing (gethash (getf dc :id) (kb-claims kb))))
+                  (let ((existing (gethash (getf dc :id) (kb:service-claims kb))))
                     (if existing
                         (setf (getf existing :retracted-p) (getf dc :withdrawn-p)
                               (getf existing :withdrawn-p) (getf dc :withdrawn-p))
                         (progn
                           (setf (getf dc :retracted-p) (getf dc :withdrawn-p)
-                                (gethash (getf dc :id) (kb-claims kb)) dc)
-                          (push (getf dc :id) (kb-claim-order kb))))))
+                                (gethash (getf dc :id) (kb:service-claims kb)) dc)
+                          (push (getf dc :id) (kb:service-claim-order kb))))))
                 ;; Sweep previously derived inferred claims that lost all valid support
                 (maphash (lambda (cid c)
                            (when (and (eq (getf c :standing) :inferred)
@@ -308,9 +308,9 @@ Returns plist (:derived :withdrawn :disputes :active-claims)."
                              (setf (getf c :retracted-p) t
                                    (getf c :withdrawn-p) t)
                              (incf withdrawn-count)))
-                         (kb-claims kb))
-                (setf (re-last-evaluated-seq engine) (kb-seq kb))
-                (kb-persist-state-unlocked kb)
+                         (kb:service-claims kb))
+                (setf (re-last-evaluated-seq engine) (kb:service-seq kb))
+                (kb::persist-state-unlocked kb)
                 (list :derived (length (remove-if (lambda (c) (getf c :withdrawn-p)) derived))
                       :withdrawn (+ withdrawn-count (hash-table-count disputed-ids))
                       :disputes (length all-witnesses)
@@ -339,8 +339,8 @@ Otherwise keeps the proposal documented and :INACTIVE."
          (rule-id (getf rule :id))
          (kb (re-kb engine)))
     (loop for attempt from 1 to 3
-          do (let* ((snap-seq (bt:with-lock-held ((kb-lock kb)) (kb-seq kb)))
-                    (base-claims (bt:with-lock-held ((kb-lock kb)) (snapshot-base-claims kb)))
+          do (let* ((snap-seq (bt:with-lock-held ((kb:service-lock kb)) (kb:service-seq kb)))
+                    (base-claims (bt:with-lock-held ((kb:service-lock kb)) (snapshot-base-claims kb)))
                     (existing-active (bt:with-lock-held ((re-lock engine))
                                        (loop for r being the hash-values of (re-rules engine)
                                              when (and (eq (getf r :status) :active)
@@ -371,8 +371,8 @@ Otherwise keeps the proposal documented and :INACTIVE."
                                   (t :admitted)))
                         (concurrent-change nil))
                    (bt:with-lock-held ((re-lock engine))
-                     (bt:with-lock-held ((kb-lock kb))
-                       (if (/= snap-seq (kb-seq kb))
+                     (bt:with-lock-held ((kb:service-lock kb))
+                       (if (/= snap-seq (kb:service-seq kb))
                            (setf concurrent-change t)
                            (progn
                              (setf (getf candidate :status) (if admit-p :active :inactive)
