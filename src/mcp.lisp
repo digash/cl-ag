@@ -107,7 +107,7 @@ when no manager is loaded."
   "Return the params of cl-ag's MCP initialize request."
   (json-object "protocolVersion" "2025-03-26"
                "capabilities" (json-object)
-               "clientInfo" (json-object "name" "cl-ag" "version" "0.1.0")))
+               "clientInfo" (json-object "name" "cl-ag" "version" "0.2.0")))
 
 (defun mcp-rpc (manager server method &key params notification (allow-reinit t) (allow-refresh t))
   "Send one Streamable HTTP JSON-RPC 2.0 request or notification to MCP SERVER.

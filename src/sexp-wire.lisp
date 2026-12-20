@@ -28,6 +28,7 @@
                   :conclusion
                   :project :domain :visibility :origin :actor :seq :next-cursor :has-more
                   :latest-seq :since :limit :events :truncated :snapshot-seq :include-retracted
+                  :for-provider
                   ;; Literal / entity refs
                   :kind :literal :datatype :iri :entity :value :raw :repo
                   ;; Work claims, attempts & budgets

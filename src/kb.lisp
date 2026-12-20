@@ -496,9 +496,15 @@ Enforces domain, project/visibility scope, AND provider-disclosure boundary."
           reply)))))
 
 (defun lookup (kb ctx &key request subject predicate object project revision environment
-                           include-retracted (limit 50))
-  "Bounded visibility-filtered claim lookup returning pure S-expression reply."
-  (let* ((pred (when (and (stringp predicate) (plusp (length predicate)))
+                           include-retracted for-provider (limit 50))
+  "Bounded visibility-filtered claim lookup returning pure S-expression reply.
+FOR-PROVIDER can only narrow visibility (never widen it)."
+  (let* ((eff-ctx (if (and for-provider (not (getf ctx :for-provider)))
+                      (let ((copy (copy-list ctx)))
+                        (setf (getf copy :for-provider) t)
+                        copy)
+                      ctx))
+         (pred (when (and (stringp predicate) (plusp (length predicate)))
                  (if (position #\: predicate) (cl-ag:expand-term predicate) predicate)))
          (obj (when (and (stringp object) (plusp (length object)))
                 (if (position #\: object) (cl-ag:expand-term object) object)))
@@ -509,7 +515,7 @@ Enforces domain, project/visibility scope, AND provider-disclosure boundary."
         (dolist (cid (service-claim-order kb))
           (let ((c (gethash cid (service-claims kb))))
             (when (and c
-                       (item-visible-p c ctx)
+                       (item-visible-p c eff-ctx)
                        (or include-retracted (not (getf c :retracted-p)))
                        (or (null subject) (string= subject (getf c :subject))
                            (string= subject (cl-ag:compact-term (getf c :subject))))
@@ -894,6 +900,7 @@ Returns a pure S-expression reply plist."
                      :revision (getf data :revision)
                      :environment (getf data :environment)
                      :include-retracted (getf data :include-retracted)
+                     :for-provider (getf data :for-provider)
                      :limit (or (getf data :limit) 50)))
             (:explain
              (explain kb ctx :request req-id :claim (getf data :claim) :expand (getf data :expand)))
@@ -1025,7 +1032,10 @@ Accepts an in-process SERVICE or a Unix socket path string, routing through CLIE
 (defun start-socket-server (kb &key socket-path default-context)
   "Start a private line-delimited S-expression Unix domain socket listener for KB."
   (let* ((path (or socket-path (default-socket-path (service-store-dir kb))))
-         (ctx (or default-context (make-client-context :domain (service-domain kb))))
+         (ctx (or default-context
+                  (make-client-context :domain (service-domain kb)
+                                       :visibility :domain
+                                       :provider-disclosable t)))
          (listener (make-instance 'sb-bsd-sockets:local-socket :type :stream)))
     (when (probe-file path) (delete-file path))
     (sb-bsd-sockets:socket-bind listener path)

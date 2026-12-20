@@ -363,6 +363,18 @@ and Item 1.2 socket-backed controller KB + /status reporting."
              (cl-ag:run-acp-server :input in :output out :synchronous-p t)
              (let ((text (get-output-stream-string out)))
                (assert (search "\"seq\":1" text))))
+           ;; Verify Option A system-prompt auto-injection: project provider-disclosable fact appears,
+           ;; while local-only org-wiki fact stays strictly out of GPA!
+           (let ((ctx-local-org (kb:make-client-context :actor "user" :project "org-wiki" :domain "default"
+                                                        :visibility :domain :provider-disclosable nil)))
+             (kb:observe kb ctx-local-org :request "local-org-secret"
+                         :attempt "org" :subject "urn:org:secret-note" :predicate "org:heading"
+                         :object (list :literal "LOCAL-ONLY-WIKI-SECRET" :datatype "xsd:string")
+                         :source "org/secret.org" :revision "r1" :environment "org"))
+           (let ((sys (cl-ag::build-system-prompt root)))
+             (assert (search "<kb_context" sys))
+             (assert (search "earl:passed" sys))
+             (assert (null (search "LOCAL-ONLY-WIKI-SECRET" sys))))
            ;; Check job_status returns valid list when empty
            (let ((r-js (cl-ag:execute-tool "job_status" (cl-ag:json-object) specs)))
              (assert (getf r-js :ok))))

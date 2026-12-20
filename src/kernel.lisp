@@ -396,13 +396,38 @@ Your conversation is (context), a list of message plists in the image. It is rea
 A tool result may end with a usage line: turn, context used against the window, tokens, cost and elapsed minutes."
   "Short runtime description that opens the system prompt.")
 
+(defvar *autoinject-kb-context-p* t
+  "When true and *CONTROLLER-KB* is active, inject a bounded 512-token project KB context block
+into the system prompt at session start (strictly :FOR-PROVIDER T so local-only facts stay out of GPA).")
+
+(defun session-kb-context-block (cwd)
+  "Return a formatted <kb_context> XML block for CWD's project when *CONTROLLER-KB* is online
+and has provider-disclosable facts for this project; otherwise NIL.
+Strictly enforces :FOR-PROVIDER T so local-only org-wiki claims are never auto-injected."
+  (when (and *autoinject-kb-context-p* *controller-kb* (fboundp 'build-context-packet))
+    (ignore-errors
+      (let* ((project (or (car (last (pathname-directory (uiop:ensure-directory-pathname cwd)))) "default"))
+             (ctx (kb:make-client-context :actor "session-init"
+                                          :project project
+                                          :domain (kb:service-domain-of *controller-kb*)
+                                          :allowed-projects (list project)
+                                          :visibility :project
+                                          :for-provider t
+                                          :origin "system-prompt"))
+             (pkt (funcall 'build-context-packet *controller-kb* ctx :max-tokens 512))
+             (text (string-trim '(#\Space #\Tab #\Newline #\Return) (or (getf pkt :text) ""))))
+        (when (and (not (getf pkt :stale-p)) (plusp (length text)))
+          (format nil "<kb_context project=\"~a\" seq=\"~d\" tokens=\"~d\">~%~a~%</kb_context>"
+                  project (or (getf pkt :seq) 0) (or (getf pkt :estimated-tokens) 0) text))))))
+
 (defun build-system-prompt (cwd &key extra-system (system-mode "append"))
-  "Assemble the system prompt from the runtime description, user/project AGENTS.md, APPEND_SYSTEM.md, skills, and client systemPrompt."
+  "Assemble the system prompt from the runtime description, user/project AGENTS.md, APPEND_SYSTEM.md, skills, selective KB context, and client systemPrompt."
   (let* ((home (or (posix:getenv "HOME") ""))
          (global-agents (read-optional-text (format nil "~a/.config/cl-ag/AGENTS.md" home)))
          (append-sys (read-optional-text (format nil "~a/.config/cl-ag/APPEND_SYSTEM.md" home)))
          (project-agents (read-optional-text (format nil "~a/AGENTS.md" (string-right-trim "/" cwd))))
          (skills (load-available-skills cwd))
+         (kb-block (session-kb-context-block cwd))
          (trimmed-extra (string-trim '(#\Space #\Tab #\Newline #\Return) (or extra-system ""))))
     (if (and (string-equal system-mode "replace") (plusp (length trimmed-extra)))
         (format nil "~a~%" trimmed-extra)
@@ -423,6 +448,8 @@ A tool result may end with a usage line: turn, context used against the window, 
                       (getf skill :path)
                       (single-line-preview (getf skill :description) 120)))
             (format out "</available_skills>~%"))
+          (when kb-block
+            (format out "~%~a~%" kb-block))
           (when (plusp (length trimmed-extra))
             (format out "~%<client_system_prompt>~%~a~%</client_system_prompt>~%" trimmed-extra))))))
 

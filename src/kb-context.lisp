@@ -38,22 +38,91 @@
     (format nil "[~a]~:[~; [DISPUTED]~] ~a ~a ~a (rev=~a env=~a src=~a)"
             (getf c :id) disputed-p subj pred obj rev env src)))
 
+(defun build-context-packet-from-socket (socket-path ctx &key (max-tokens *default-context-token-target*)
+                                                              (blind-reviewer nil)
+                                                              (first-submission-done-p nil)
+                                                              (subject-filter nil))
+  "Build a bounded 512-token selective context packet over a remote KB Unix socket."
+  (let* ((char-budget (* (max 32 max-tokens) 4))
+         (withhold-peer-conclusions (and blind-reviewer (not first-submission-done-p)))
+         (lu (kb:client-request socket-path
+                                (list :v 1 :op :lookup
+                                      :request (format nil "ctx-lu-~d" (get-universal-time))
+                                      :data (list :for-provider (not (null (getf ctx :for-provider)))
+                                                  :limit 100))
+                                ctx))
+         (st (kb:client-request socket-path
+                                (list :v 1 :op :status
+                                      :request (format nil "ctx-st-~d" (get-universal-time)))
+                                ctx)))
+    (when (or (getf lu :error) (getf st :error))
+      (return-from build-context-packet-from-socket
+        (list :text "" :seq 0 :estimated-tokens 0 :max-tokens max-tokens
+              :included-ids nil :more-ids nil :stale-p t
+              :blind-reviewer (not (null withhold-peer-conclusions)))))
+    (let* ((seq (or (getf (getf st :data) :seq) 0))
+           (claims (getf (getf lu :data) :claims))
+           (attempts (getf (getf st :data) :attempts))
+           (facts nil)
+           (failed nil)
+           (wip nil)
+           (included-ids nil)
+           (more-ids nil)
+           (out (make-string-output-stream))
+           (used-chars 0))
+      (dolist (c claims)
+        (when (and (getf c :current)
+                   (or (null subject-filter) (search subject-filter (or (getf c :subject) "")))
+                   (not (and withhold-peer-conclusions (eq (getf c :standing) :inferred))))
+          (let* ((obj (let ((o (getf c :object)))
+                        (if (and (listp o) (member :literal o)) (princ-to-string (getf o :literal)) (princ-to-string o))))
+                 (line (format nil "[~a] ~a ~a ~a (rev=~a env=~a src=~a)"
+                               (getf c :id) (getf c :subject) (getf c :predicate) obj
+                               (or (getf c :revision) "") (or (getf c :environment) "") (or (getf c :source) ""))))
+            (if (equal obj "earl:failed")
+                (push (cons (getf c :id) line) failed)
+                (push (cons (getf c :id) line) facts)))))
+      (dolist (att attempts)
+        (when (eq (getf att :status) :active)
+          (push (cons (getf att :attempt)
+                      (format nil "[WIP ~a] work=~a owner=~a check=~a"
+                              (getf att :attempt) (getf att :work-id) (getf att :owner) (or (getf att :check) "")))
+                wip)))
+      (flet ((emit-line (line)
+               (let ((len (1+ (length line))))
+                 (when (<= (+ used-chars len) char-budget)
+                   (write-line line out)
+                   (incf used-chars len)
+                   t))))
+        (dolist (section (list (cons "Failed approaches:" (nreverse failed))
+                               (cons "Work in progress:" (nreverse wip))
+                               (cons "Facts:" (nreverse facts))))
+          (when (cdr section)
+            (emit-line (car section))
+            (dolist (pair (cdr section))
+              (if (emit-line (cdr pair))
+                  (push (car pair) included-ids)
+                  (push (car pair) more-ids))))))
+      (let ((text (get-output-stream-string out)))
+        (list :text text :seq seq :estimated-tokens (estimate-string-tokens text)
+              :max-tokens max-tokens :included-ids (nreverse included-ids)
+              :more-ids (nreverse more-ids) :stale-p nil
+              :blind-reviewer (not (null withhold-peer-conclusions)))))))
+
 (defun build-context-packet (kb ctx &key (max-tokens *default-context-token-target*)
                                          (blind-reviewer nil)
                                          (first-submission-done-p nil)
                                          (stale-p nil)
                                          (subject-filter nil))
   "Build a bounded, deduplicated selective context packet from KB under security context CTX.
-Enforces:
-  - Identical visibility & provider-disclosure rules (ITEM-VISIBLE-P) across all facts,
-    derived conclusions, disputes, and cross-project items (disallowed domains omitted).
-  - Default 512 estimated token cap, returning :MORE-IDS for truncated items.
-  - Clear [DISPUTED] marking on disputed items.
-  - Sections for applicable facts, work in progress, failed approaches, and disputes.
-  - Blind reviewer mode (:BLIND-REVIEWER T): exposes measured facts (:OBSERVED) and sources
-    while withholding peer conclusions (:INFERRED claims and peer attempt summaries) until
-    FIRST-SUBMISSION-DONE-P is true!
-  - Stale indicator when KB is offline/stale."
+Works over both an in-process KB:SERVICE and a Unix socket path string."
+  (when (stringp kb)
+    (return-from build-context-packet
+      (build-context-packet-from-socket kb ctx
+                                        :max-tokens max-tokens
+                                        :blind-reviewer blind-reviewer
+                                        :first-submission-done-p first-submission-done-p
+                                        :subject-filter subject-filter)))
   (let* ((char-budget (* (max 32 max-tokens) 4))
          (withhold-peer-conclusions (and blind-reviewer (not first-submission-done-p)))
          (facts nil)

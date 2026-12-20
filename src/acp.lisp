@@ -1042,7 +1042,7 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
         server id
         (json-object
          "protocolVersion" 1
-         "agentInfo" (json-object "name" "cl-ag" "title" "CL-Ag" "version" "0.1.0")
+         "agentInfo" (json-object "name" "cl-ag" "title" "CL-Ag" "version" "0.2.0")
          "agentCapabilities" (json-object
                               "loadSession" t
                               "promptCapabilities" (json-object "image" t "embeddedContext" t)

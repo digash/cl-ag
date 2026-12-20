@@ -18,7 +18,7 @@
   "Load optional site Lisp EXTENSION before saving the cl-ag executable."
   (package
     (name "cl-ag")
-    (version "0.1.0")
+    (version "0.2.0")
     (source
      (local-file %root "cl-ag-source" #:recursive? #t
                  #:select? (lambda (file stat)
