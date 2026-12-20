@@ -222,14 +222,20 @@ Works over both an in-process KB:SERVICE and a Unix socket path string."
 
 (defun context-delta-since (kb ctx since-seq &key (max-tokens *default-context-token-target*)
                                                   blind-reviewer first-submission-done-p)
-  "Check KB's change cursor since SINCE-SEQ and return a refreshed context packet only when
-relevant visible changes occurred (or resync packet on cursor expiry)."
-  (let* ((ch (kb:changes kb ctx
-                         :request (format nil "ctx-delta-~d-~d" since-seq (get-universal-time))
-                         :since since-seq :limit 50))
+  "Check KB's change cursor since SINCE-SEQ (in-process or over kb.sock) and return a refreshed
+context packet only when relevant visible changes occurred (or resync packet on cursor expiry)."
+  (let* ((ch (kb:client-request
+              kb
+              (list :v 1 :op :changes
+                    :request (format nil "ctx-delta-~d-~d" since-seq (get-universal-time))
+                    :data (list :since since-seq :limit 50
+                                :for-provider (not (null (getf ctx :for-provider)))))
+              ctx))
          (err-code (getf (getf ch :error) :code))
          (events (getf (getf ch :data) :events)))
     (cond
+      ((eq err-code :unavailable)
+       (list :changed-p nil :stale-p t :seq since-seq))
       ((eq err-code :cursor-expired)
        (let ((pkt (build-context-packet kb ctx :max-tokens max-tokens
                                         :blind-reviewer blind-reviewer
@@ -242,3 +248,61 @@ relevant visible changes occurred (or resync packet on cursor expiry)."
          (append pkt (list :changed-p t :event-count (length events)))))
       (t
        (list :changed-p nil :seq (or (getf (getf ch :data) :latest-seq) since-seq))))))
+
+(defun session-kb-provider-context (kb cwd)
+  "Build the strict :FOR-PROVIDER T context for auto-injecting selective KB context into a session.
+Excludes local-only org-wiki claims (which remain accessible only on demand via the llm-wiki skill)."
+  (let ((project (or (and cwd (car (last (pathname-directory (uiop:ensure-directory-pathname cwd)))))
+                     "default")))
+    (kb:make-client-context :actor (or *session-id* "session")
+                            :project project
+                            :domain (kb:service-domain-of kb)
+                            :allowed-projects (list project "instructions" "default")
+                            :visibility :project
+                            :provider-disclosable t
+                            :for-provider t
+                            :origin "session-context")))
+
+(defun session-kb-context-snippet (cwd &key (kb *controller-kb*) (max-tokens *default-context-token-target*))
+  "Return (VALUES SNIPPET SEQ) for turn-0 system prompt injection, or (VALUES NIL 0) when KB is
+inactive, offline, or has no provider-disclosable facts for CWD.
+Strictly enforces :FOR-PROVIDER T so local-only org-wiki notes are never auto-injected."
+  (when kb
+    (let* ((ctx (session-kb-provider-context kb cwd))
+           (pkt (ignore-errors (build-context-packet kb ctx :max-tokens max-tokens)))
+           (text (and pkt (string-trim '(#\Space #\Tab #\Newline #\Return) (or (getf pkt :text) ""))))
+           (seq (or (and pkt (getf pkt :seq)) 0)))
+      (if (and text (plusp (length text)) (not (getf pkt :stale-p)))
+          (values (format nil "<kb_context seq=\"~d\" more_ids=\"~d\">~%~a~%</kb_context>"
+                          seq (length (getf pkt :more-ids)) text)
+                  seq)
+          (values nil seq)))))
+
+(defclass kb-context-delta-hook (hook)
+  ((kb :initarg :kb :reader delta-hook-kb)
+   (cwd :initarg :cwd :reader delta-hook-cwd)
+   (last-seq :initarg :last-seq :initform 0 :accessor delta-hook-last-seq)
+   (max-tokens :initarg :max-tokens :initform *default-context-token-target* :reader delta-hook-max-tokens))
+  (:documentation "Hook checking KB's change cursor before subsequent LLM turns and injecting a
+bounded <kb_delta> message ONLY when new provider-disclosable facts arrived (preserving prompt caching)."))
+
+(defmethod on-event ((hook kb-context-delta-hook) event)
+  (when (and (eq (hook-event-span event) :llm-query)
+             (eq (hook-event-stage event) :enter)
+             (plusp (hook-event-iteration event))
+             (delta-hook-kb hook))
+    (let* ((kb (delta-hook-kb hook))
+           (ctx (session-kb-provider-context kb (delta-hook-cwd hook)))
+           (delta (ignore-errors
+                    (context-delta-since kb ctx (delta-hook-last-seq hook)
+                                         :max-tokens (delta-hook-max-tokens hook)))))
+      (when (and delta (getf delta :changed-p))
+        (let ((new-seq (or (getf delta :seq) (delta-hook-last-seq hook)))
+              (text (string-trim '(#\Space #\Tab #\Newline #\Return) (or (getf delta :text) ""))))
+          (setf (delta-hook-last-seq hook) new-seq)
+          (when (plusp (length text))
+            (list (make-hook-effect
+                   :kind :add-messages
+                   :payload (list (list :role :user
+                                        :content (format nil "<kb_delta seq=\"~d\">~%~a~%</kb_delta>"
+                                                         new-seq text)))))))))))

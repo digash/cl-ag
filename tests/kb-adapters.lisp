@@ -226,12 +226,89 @@ Should never be traversed or read!
       (kb:close-service kb)
       (ignore-errors (uiop:delete-directory-tree (uiop:ensure-directory-pathname root) :validate t)))))
 
+(defun test-item-22-graphify-reconcile-and-autoinject ()
+  "Verify Item 2.2: NetworkX graphify-out/graph.json incremental reconciliation, caching,
+turn-0 <kb_context> injection (:for-provider t excluding local-only org-wiki), and mid-session <kb_delta>."
+  (let* ((root (format nil "/tmp/cl-ag-i22-~d-~d" (sb-posix:getpid) (random 1000000 (make-random-state t))))
+         (proj (format nil "~a/demo-proj" root))
+         (gpath (format nil "~a/graphify-out/graph.json" proj))
+         (kb (kb:open-service (format nil "~a/kb" root) :domain "default" :use-vg nil))
+         (sock (kb:start-socket-server kb))
+         (ctx-org (kb:make-client-context :actor "wiki" :project "org-wiki" :domain "default"
+                                          :visibility :domain :provider-disclosable nil))
+         (ctx-proj (kb:make-client-context :actor "ci" :project "demo-proj" :domain "default"
+                                           :visibility :project :provider-disclosable t)))
+    (unwind-protect
+         (progn
+           (ensure-directories-exist gpath)
+           ;; Write real Graphify NetworkX format ("links" + "source"/"target"/"built_at_commit")
+           (write-text gpath
+                       "{\"directed\":false,\"built_at_commit\":\"abc1234\",\"links\":[{\"source\":\"src/main.lisp\",\"target\":\"src/kb.lisp\",\"relation\":\"imports\",\"confidence_score\":1.0},{\"source\":\"src/kb.lisp\",\"target\":\"src/roles.lisp\",\"relation\":\"calls\",\"confidence_score\":0.9}]}")
+           ;; Also add a local-only org-wiki claim that MUST NOT be auto-injected into GPA prompts!
+           (kb:observe kb ctx-org :request "org-secret-1" :attempt "org-import"
+                       :subject "urn:cl-ag:org:node:private-note" :predicate "org:heading"
+                       :object (list :literal "LOCAL_WIKI_ONLY_SECRET_NOTE" :datatype "xsd:string")
+                       :source "org/private-note.org" :revision "r1" :environment "org")
+           ;; 1. First reconcile imports both NetworkX edges over Unix socket
+           (let ((r1 (cl-ag:reconcile-project-graphify sock proj :max-edges nil :async nil)))
+             (assert (= (getf r1 :imported) 2))
+             (assert (string= (getf r1 :revision) "abc1234")))
+           ;; 2. Second reconcile on unchanged file is a fast cache hit (:skipped :unchanged)
+           (let ((r2 (cl-ag:reconcile-project-graphify sock proj :max-edges nil :async nil)))
+             (assert (eq (getf r2 :skipped) :unchanged)))
+           ;; 3. Invoke with *controller-kb* bound: turn 0 gets <kb_context> (no org-wiki!),
+           ;;    turn 1 with no KB changes gets NO <kb_delta>, turn 2 after new fact gets <kb_delta>!
+           (let* ((cl-ag:*controller-kb* sock)
+                  (cl-ag::*autoinject-kb-context-p* t)
+                  (turn 0)
+                  (seen-sys nil)
+                  (turn1-had-delta nil)
+                  (turn2-had-delta nil)
+                  (mock (make-instance
+                         'cl-ag:mock-llm
+                         :model "mock-econ"
+                         :handler (lambda (msgs &key system &allow-other-keys)
+                                    (incf turn)
+                                    (cond
+                                      ((= turn 1)
+                                       (setf seen-sys system)
+                                       (cl-ag:make-llm-response
+                                        :tool-calls (list (cl-ag::make-tool-call-item
+                                                           :id "tc1" :name "ls"
+                                                           :arguments-json "{}" :arguments (cl-ag:json-object)))))
+                                      ((= turn 2)
+                                       (setf turn1-had-delta
+                                             (some (lambda (m) (search "<kb_delta" (or (getf m :content) ""))) msgs))
+                                       (kb:observe kb ctx-proj :request "mid-session-fact" :attempt "peer"
+                                                   :subject "urn:cl-ag:demo:build" :predicate "earl:outcome"
+                                                   :object "earl:failed" :source "peer-ci"
+                                                   :revision "abc1234" :environment "env1")
+                                       (cl-ag:make-llm-response
+                                        :tool-calls (list (cl-ag::make-tool-call-item
+                                                           :id "tc2" :name "ls"
+                                                           :arguments-json "{}" :arguments (cl-ag:json-object)))))
+                                      (t
+                                       (setf turn2-had-delta
+                                             (some (lambda (m) (search "<kb_delta" (or (getf m :content) ""))) msgs))
+                                       (cl-ag:make-llm-response :text "done")))))))
+             (let ((ans (cl-ag:invoke "check project" :cwd proj :llm mock
+                                      :tools (cl-ag:make-local-file-tool-specs '("ls")))))
+               (assert (string= ans "done"))
+               (assert (search "<kb_context" seen-sys))
+               (assert (search "graphify:imports" seen-sys))
+               (assert (null (search "LOCAL_WIKI_ONLY_SECRET_NOTE" seen-sys)))
+               (assert (not turn1-had-delta))
+               (assert turn2-had-delta))))
+      (kb:close-service kb)
+      (ignore-errors (uiop:delete-directory-tree (uiop:ensure-directory-pathname root) :validate t)))))
+
 (defun run-adapter-tests ()
   (test-i1-code-and-graphify)
   (test-i2-org-exclusions-moved-pages-and-preview)
   (test-i3-selective-context-blind-reviewer-and-disclosure)
   (test-wiki-operations-and-dedup)
-  (format t "PASS: all Ticket I (I1/I2/I3) & Item 3.1 wiki checks.~%")
+  (test-item-22-graphify-reconcile-and-autoinject)
+  (format t "PASS: all Ticket I (I1/I2/I3), Item 2.2 & Item 3.1 checks.~%")
   t)
 
 (run-adapter-tests)

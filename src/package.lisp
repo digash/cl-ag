@@ -329,6 +329,7 @@ and short package-local nicknames for all preloaded Guix Common Lisp libraries."
            ;; Cross-work adapters & selective context (Ticket I)
            #:read-git-revision
            #:import-graphify-json
+           #:reconcile-project-graphify
            #:import-consumer-pin
            #:parse-org-text
            #:import-org-directory
@@ -340,6 +341,8 @@ and short package-local nicknames for all preloaded Guix Common Lisp libraries."
            #:kb-wiki-capture
            #:build-context-packet
            #:context-delta-since
+           #:session-kb-context-snippet
+           #:kb-context-delta-hook
            ;; Independent jobs, isolation, escalation & discovery (Tickets F, G, J)
            #:*controller-kb*
            #:*controller-job-manager*

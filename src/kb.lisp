@@ -289,6 +289,7 @@ Enforces domain, project/visibility scope, AND provider-disclosure boundary."
          (case item-vis
            (:domain t)
            (:project (or (null item-project)
+                         (member :all allowed)
                          (member item-project allowed :test #'string=)))
            (:private (and (equal (getf item :actor) (getf ctx :actor))
                           (or (null item-project)
@@ -560,9 +561,15 @@ FOR-PROVIDER can only narrow visibility (never widen it)."
                                                    :version (or (getf c :rule-version) 0)))))))
           (ok-reply request (service-seq kb) data))))))
 
-(defun changes (kb ctx &key request (since 0) (limit 100))
-  "Paginate durable monotonic change events strictly after SINCE, signaling :CURSOR-EXPIRED with snapshot."
-  (let ((cap (min (max 1 (if (integerp limit) limit 100)) 500)))
+(defun changes (kb ctx &key request (since 0) (limit 100) for-provider)
+  "Paginate durable monotonic change events strictly after SINCE, signaling :CURSOR-EXPIRED with snapshot.
+FOR-PROVIDER can only narrow visibility (never widen it)."
+  (let ((eff-ctx (if (and for-provider (not (getf ctx :for-provider)))
+                     (let ((copy (copy-list ctx)))
+                       (setf (getf copy :for-provider) t)
+                       copy)
+                     ctx))
+        (cap (min (max 1 (if (integerp limit) limit 100)) 500)))
     (unless (and (integerp since) (>= since 0))
       (return-from changes (error-reply request :invalid "changes :since must be a non-negative integer.")))
     (bt:with-lock-held ((service-lock kb))
@@ -570,7 +577,7 @@ FOR-PROVIDER can only narrow visibility (never widen it)."
         (let ((snap-claims nil))
           (dolist (cid (reverse (service-claim-order kb)))
             (let ((c (gethash cid (service-claims kb))))
-              (when (and c (not (getf c :retracted-p)) (item-visible-p c ctx))
+              (when (and c (not (getf c :retracted-p)) (item-visible-p c eff-ctx))
                 (push (claim->sexp c) snap-claims))))
           (return-from changes
             (list :v 1
@@ -584,7 +591,7 @@ FOR-PROVIDER can only narrow visibility (never widen it)."
       (let* ((ordered (reverse (service-events kb)))
              (eligible (remove-if-not (lambda (ev)
                                         (and (> (getf ev :seq) since)
-                                             (item-visible-p ev ctx)))
+                                             (item-visible-p ev eff-ctx)))
                                       ordered))
              (page (if (> (length eligible) cap) (subseq eligible 0 cap) eligible))
              (has-more (> (length eligible) cap))
@@ -905,7 +912,9 @@ Returns a pure S-expression reply plist."
             (:explain
              (explain kb ctx :request req-id :claim (getf data :claim) :expand (getf data :expand)))
             (:changes
-             (changes kb ctx :request req-id :since (or (getf data :since) 0) :limit (or (getf data :limit) 100)))
+             (changes kb ctx :request req-id :since (or (getf data :since) 0)
+                      :limit (or (getf data :limit) 100)
+                      :for-provider (getf data :for-provider)))
             (:propose
              (propose kb ctx :request req-id
                       :kind (or (getf data :kind) :rule)
@@ -1034,6 +1043,7 @@ Accepts an in-process SERVICE or a Unix socket path string, routing through CLIE
   (let* ((path (or socket-path (default-socket-path (service-store-dir kb))))
          (ctx (or default-context
                   (make-client-context :domain (service-domain kb)
+                                       :allowed-projects '(:all)
                                        :visibility :domain
                                        :provider-disclosable t)))
          (listener (make-instance 'sb-bsd-sockets:local-socket :type :stream)))

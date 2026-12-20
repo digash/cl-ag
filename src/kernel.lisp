@@ -401,24 +401,12 @@ A tool result may end with a usage line: turn, context used against the window, 
 into the system prompt at session start (strictly :FOR-PROVIDER T so local-only facts stay out of GPA).")
 
 (defun session-kb-context-block (cwd)
-  "Return a formatted <kb_context> XML block for CWD's project when *CONTROLLER-KB* is online
-and has provider-disclosable facts for this project; otherwise NIL.
-Strictly enforces :FOR-PROVIDER T so local-only org-wiki claims are never auto-injected."
-  (when (and *autoinject-kb-context-p* *controller-kb* (fboundp 'build-context-packet))
-    (ignore-errors
-      (let* ((project (or (car (last (pathname-directory (uiop:ensure-directory-pathname cwd)))) "default"))
-             (ctx (kb:make-client-context :actor "session-init"
-                                          :project project
-                                          :domain (kb:service-domain-of *controller-kb*)
-                                          :allowed-projects (list project)
-                                          :visibility :project
-                                          :for-provider t
-                                          :origin "system-prompt"))
-             (pkt (funcall 'build-context-packet *controller-kb* ctx :max-tokens 512))
-             (text (string-trim '(#\Space #\Tab #\Newline #\Return) (or (getf pkt :text) ""))))
-        (when (and (not (getf pkt :stale-p)) (plusp (length text)))
-          (format nil "<kb_context project=\"~a\" seq=\"~d\" tokens=\"~d\">~%~a~%</kb_context>"
-                  project (or (getf pkt :seq) 0) (or (getf pkt :estimated-tokens) 0) text))))))
+  "Return (VALUES XML-BLOCK SEQ) for CWD's project when *CONTROLLER-KB* is online
+and has provider-disclosable facts for this project; otherwise (VALUES NIL 0).
+Strictly enforces :FOR-PROVIDER T so local-only org-wiki claims stay in the llm-wiki skill."
+  (if (and *autoinject-kb-context-p* *controller-kb* (fboundp 'session-kb-context-snippet))
+      (ignore-errors (funcall 'session-kb-context-snippet cwd :kb *controller-kb* :max-tokens 512))
+      (values nil 0)))
 
 (defun build-system-prompt (cwd &key extra-system (system-mode "append"))
   "Assemble the system prompt from the runtime description, user/project AGENTS.md, APPEND_SYSTEM.md, skills, selective KB context, and client systemPrompt."
@@ -427,7 +415,7 @@ Strictly enforces :FOR-PROVIDER T so local-only org-wiki claims are never auto-i
          (append-sys (read-optional-text (format nil "~a/.config/cl-ag/APPEND_SYSTEM.md" home)))
          (project-agents (read-optional-text (format nil "~a/AGENTS.md" (string-right-trim "/" cwd))))
          (skills (load-available-skills cwd))
-         (kb-block (session-kb-context-block cwd))
+         (kb-block (nth-value 0 (session-kb-context-block cwd)))
          (trimmed-extra (string-trim '(#\Space #\Tab #\Newline #\Return) (or extra-system ""))))
     (if (and (string-equal system-mode "replace") (plusp (length trimmed-extra)))
         (format nil "~a~%" trimmed-extra)
@@ -946,6 +934,16 @@ Propagates dynamic scopes, hooks, and recursion depth across nested invocations.
         (let ((val (hook-effect-payload supplied)))
           (dispatch-hooks :invoke :exit (list :task task :status :completed :result val))
           (return-from invoke val))))
+    (when (and *autoinject-kb-context-p* *controller-kb* (not *isolate-session-from-image*))
+      (when (fboundp 'reconcile-project-graphify)
+        (ignore-errors (funcall 'reconcile-project-graphify *controller-kb* active-cwd :async t :max-edges 250)))
+      (when (find-class 'kb-context-delta-hook nil)
+        (let ((start-seq (or (nth-value 1 (session-kb-context-block active-cwd)) 0)))
+          (push (make-instance 'kb-context-delta-hook
+                               :kb *controller-kb*
+                               :cwd active-cwd
+                               :last-seq start-seq)
+                *active-hooks*))))
     (let* ((system (build-system-prompt active-cwd
                                         :extra-system (and session (session-system-prompt session))
                                         :system-mode (or (and session (session-system-prompt-mode session))
