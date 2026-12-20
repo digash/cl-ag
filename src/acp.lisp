@@ -1420,7 +1420,6 @@ accepting thread, or NIL when another controller holds the project."
       (setf *worker-client* worker)
       (unless *controller-kb*
         (setf *controller-kb* (kb:user-kb-socket-path)))
-      (ignore-errors (reconcile-project-graphify *controller-kb* project :async t :max-edges 250))
       (unless *controller-job-manager*
         (let ((project-name (or (car (last (pathname-directory (uiop:ensure-directory-pathname project)))) "default")))
           (setf *controller-job-manager*

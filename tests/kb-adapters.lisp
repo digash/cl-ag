@@ -11,11 +11,11 @@
 (defpackage #:cl-ag-adapters-tests
   (:use #:cl #:test-support)
   (:local-nicknames (#:kb #:cl-ag-kb))
-  (:documentation "Standalone tests for Ticket I (I1 code/graphify, I2 org, I3 selective context)."))
+  (:documentation "Standalone tests for Ticket I (I1 code, I2 org, I3 selective context)."))
 
 (in-package #:cl-ag-adapters-tests)
 
-(defun test-i1-code-and-graphify ()
+(defun test-i1-code-graph-and-pins ()
   (let* ((root (format nil "/tmp/cl-ag-i1-~d-~d" (sb-posix:getpid) (random 1000000 (make-random-state t))))
          (kb (cl-ag::open-kb-service (format nil "~a/kb" root) :use-vg nil))
          (ctx (cl-ag::make-client-context :actor "scanner" :project "p1" :provider-disclosable t)))
@@ -24,22 +24,22 @@
            ;; Verify Git revision reading on current cl-ag checkout
            (let ((rev (cl-ag::read-git-revision ".")))
              (assert (and (stringp rev) (= (length rev) 40))))
-           ;; Complete Graphify scan imports 2 edges
-           (let* ((g1 "{\"repo\":\"repo1\",\"revision\":\"r1\",\"extractorVersion\":\"graphify/1.0\",\"edges\":[{\"from\":\"src/a.lisp\",\"to\":\"src/b.lisp\",\"relation\":\"imports\",\"confidence\":0.95},{\"from\":\"src/a.lisp\",\"to\":\"src/c.lisp\",\"relation\":\"calls\",\"confidence\":0.8}]}")
-                  (r1 (cl-ag::import-graphify-json kb ctx g1 :source-id "gscan" :complete t))
+           ;; Complete code-graph scan imports 2 edges
+           (let* ((g1 "{\"repo\":\"repo1\",\"revision\":\"r1\",\"extractorVersion\":\"code-graph/1.0\",\"edges\":[{\"from\":\"src/a.lisp\",\"to\":\"src/b.lisp\",\"relation\":\"imports\",\"confidence\":0.95},{\"from\":\"src/a.lisp\",\"to\":\"src/c.lisp\",\"relation\":\"calls\",\"confidence\":0.8}]}")
+                  (r1 (cl-ag:import-code-graph-json kb ctx g1 :source-id "cscan" :complete t))
                   ;; Repeat identical import is stable (0 new, 2 unchanged, 0 retracted)
-                  (r1-repeat (cl-ag::import-graphify-json kb ctx g1 :source-id "gscan" :complete t)))
+                  (r1-repeat (cl-ag:import-code-graph-json kb ctx g1 :source-id "cscan" :complete t)))
              (assert (= (getf r1 :imported) 2))
              (assert (= (getf r1 :retracted) 0))
              (assert (= (getf r1-repeat :imported) 0))
              (assert (= (getf r1-repeat :unchanged) 2))
              ;; Partial scan with only 1 edge MUST NOT retract the other edge!
              (let* ((g-partial "{\"repo\":\"repo1\",\"revision\":\"r1\",\"edges\":[{\"from\":\"src/a.lisp\",\"to\":\"src/b.lisp\",\"relation\":\"imports\"}]}")
-                    (rp (cl-ag::import-graphify-json kb ctx g-partial :source-id "gscan" :complete nil)))
+                    (rp (cl-ag:import-code-graph-json kb ctx g-partial :source-id "cscan" :complete nil)))
                (assert (= (getf rp :retracted) 0)))
              ;; Complete scan with only 1 edge retracts the missing edge cleanly!
              (let* ((g-complete2 "{\"repo\":\"repo1\",\"revision\":\"r1\",\"edges\":[{\"from\":\"src/a.lisp\",\"to\":\"src/b.lisp\",\"relation\":\"imports\"}]}")
-                    (rc (cl-ag::import-graphify-json kb ctx g-complete2 :source-id "gscan" :complete t)))
+                    (rc (cl-ag:import-code-graph-json kb ctx g-complete2 :source-id "cscan" :complete t)))
                (assert (= (getf rc :retracted) 1)))
              ;; Consumer pin linking preserves exact revision identity
              (let ((pin (cl-ag::import-consumer-pin kb ctx
@@ -226,12 +226,11 @@ Should never be traversed or read!
       (kb:close-service kb)
       (ignore-errors (uiop:delete-directory-tree (uiop:ensure-directory-pathname root) :validate t)))))
 
-(defun test-item-22-graphify-reconcile-and-autoinject ()
-  "Verify Item 2.2: NetworkX graphify-out/graph.json incremental reconciliation, caching,
-turn-0 <kb_context> injection (:for-provider t excluding local-only org-wiki), and mid-session <kb_delta>."
+(defun test-item-22-autoinject-and-delta-hook ()
+  "Verify turn-0 <kb_context> injection (:for-provider t excluding local-only org-wiki)
+and mid-session <kb_delta> delivery over kb.sock."
   (let* ((root (format nil "/tmp/cl-ag-i22-~d-~d" (sb-posix:getpid) (random 1000000 (make-random-state t))))
          (proj (format nil "~a/demo-proj" root))
-         (gpath (format nil "~a/graphify-out/graph.json" proj))
          (kb (kb:open-service (format nil "~a/kb" root) :domain "default" :use-vg nil))
          (sock (kb:start-socket-server kb))
          (ctx-org (kb:make-client-context :actor "wiki" :project "org-wiki" :domain "default"
@@ -240,24 +239,15 @@ turn-0 <kb_context> injection (:for-provider t excluding local-only org-wiki), a
                                            :visibility :project :provider-disclosable t)))
     (unwind-protect
          (progn
-           (ensure-directories-exist gpath)
-           ;; Write real Graphify NetworkX format ("links" + "source"/"target"/"built_at_commit")
-           (write-text gpath
-                       "{\"directed\":false,\"built_at_commit\":\"abc1234\",\"links\":[{\"source\":\"src/main.lisp\",\"target\":\"src/kb.lisp\",\"relation\":\"imports\",\"confidence_score\":1.0},{\"source\":\"src/kb.lisp\",\"target\":\"src/roles.lisp\",\"relation\":\"calls\",\"confidence_score\":0.9}]}")
-           ;; Also add a local-only org-wiki claim that MUST NOT be auto-injected into GPA prompts!
+           (ensure-directories-exist (format nil "~a/.keep" proj))
+           (kb:observe kb ctx-proj :request "proj-fact-1" :attempt "ci"
+                       :subject "urn:cl-ag:repo:demo-proj@abc:src/main.lisp" :predicate "code:imports"
+                       :object "urn:cl-ag:repo:demo-proj@abc:src/kb.lisp" :source "code-scan"
+                       :revision "abc1234" :environment "code")
            (kb:observe kb ctx-org :request "org-secret-1" :attempt "org-import"
                        :subject "urn:cl-ag:org:node:private-note" :predicate "org:heading"
                        :object (list :literal "LOCAL_WIKI_ONLY_SECRET_NOTE" :datatype "xsd:string")
                        :source "org/private-note.org" :revision "r1" :environment "org")
-           ;; 1. First reconcile imports both NetworkX edges over Unix socket
-           (let ((r1 (cl-ag:reconcile-project-graphify sock proj :max-edges nil :async nil)))
-             (assert (= (getf r1 :imported) 2))
-             (assert (string= (getf r1 :revision) "abc1234")))
-           ;; 2. Second reconcile on unchanged file is a fast cache hit (:skipped :unchanged)
-           (let ((r2 (cl-ag:reconcile-project-graphify sock proj :max-edges nil :async nil)))
-             (assert (eq (getf r2 :skipped) :unchanged)))
-           ;; 3. Invoke with *controller-kb* bound: turn 0 gets <kb_context> (no org-wiki!),
-           ;;    turn 1 with no KB changes gets NO <kb_delta>, turn 2 after new fact gets <kb_delta>!
            (let* ((cl-ag:*controller-kb* sock)
                   (cl-ag::*autoinject-kb-context-p* t)
                   (turn 0)
@@ -295,7 +285,7 @@ turn-0 <kb_context> injection (:for-provider t excluding local-only org-wiki), a
                                       :tools (cl-ag:make-local-file-tool-specs '("ls")))))
                (assert (string= ans "done"))
                (assert (search "<kb_context" seen-sys))
-               (assert (search "graphify:imports" seen-sys))
+               (assert (search "code:imports" seen-sys))
                (assert (null (search "LOCAL_WIKI_ONLY_SECRET_NOTE" seen-sys)))
                (assert (not turn1-had-delta))
                (assert turn2-had-delta))))
@@ -303,11 +293,11 @@ turn-0 <kb_context> injection (:for-provider t excluding local-only org-wiki), a
       (ignore-errors (uiop:delete-directory-tree (uiop:ensure-directory-pathname root) :validate t)))))
 
 (defun run-adapter-tests ()
-  (test-i1-code-and-graphify)
+  (test-i1-code-graph-and-pins)
   (test-i2-org-exclusions-moved-pages-and-preview)
   (test-i3-selective-context-blind-reviewer-and-disclosure)
   (test-wiki-operations-and-dedup)
-  (test-item-22-graphify-reconcile-and-autoinject)
+  (test-item-22-autoinject-and-delta-hook)
   (format t "PASS: all Ticket I (I1/I2/I3), Item 2.2 & Item 3.1 checks.~%")
   t)
 

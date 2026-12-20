@@ -935,8 +935,6 @@ Propagates dynamic scopes, hooks, and recursion depth across nested invocations.
           (dispatch-hooks :invoke :exit (list :task task :status :completed :result val))
           (return-from invoke val))))
     (when (and *autoinject-kb-context-p* *controller-kb* (not *isolate-session-from-image*))
-      (when (fboundp 'reconcile-project-graphify)
-        (ignore-errors (funcall 'reconcile-project-graphify *controller-kb* active-cwd :async t :max-edges 250)))
       (when (find-class 'kb-context-delta-hook nil)
         (let ((start-seq (or (nth-value 1 (session-kb-context-block active-cwd)) 0)))
           (push (make-instance 'kb-context-delta-hook

@@ -49,9 +49,9 @@
   (assert (string= (cl-ag::compact-term "http://www.w3.org/ns/prov#wasGeneratedBy")
                    "prov:wasGeneratedBy"))
   ;; Source-specific relations kept distinct from standard ontologies
-  (let ((g-iri (cl-ag::expand-term "graphify:imports")))
-    (assert (uiop:string-prefix-p "urn:cl-ag:source:graphify:" g-iri))
-    (assert (string= (cl-ag::compact-term g-iri) "graphify:imports")))
+  (let ((g-iri (cl-ag::expand-term "code:imports")))
+    (assert (uiop:string-prefix-p "urn:cl-ag:source:code:" g-iri))
+    (assert (string= (cl-ag::compact-term g-iri) "code:imports")))
   ;; Unknown prefix rejected
   (assert-contract-error (:invalid)
     (cl-ag::expand-term "unknown:foo"))

@@ -139,7 +139,7 @@ Signals CONTRACT-ERROR with :LIMIT or :INVALID on violation."
   "Core v1 vocabulary compact identifiers (exact case).")
 
 (defparameter *source-namespaces*
-  '(("graphify" . "urn:cl-ag:source:graphify:")
+  '(("code"     . "urn:cl-ag:source:code:")
     ("org"      . "urn:cl-ag:source:org:")
     ("git"      . "urn:cl-ag:source:git:")
     ("fixture"  . "urn:cl-ag:source:fixture:"))

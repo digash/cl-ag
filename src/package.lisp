@@ -328,8 +328,7 @@ and short package-local nicknames for all preloaded Guix Common Lisp libraries."
            #:propose-candidate-axiom
            ;; Cross-work adapters & selective context (Ticket I)
            #:read-git-revision
-           #:import-graphify-json
-           #:reconcile-project-graphify
+           #:import-code-graph-json
            #:import-consumer-pin
            #:parse-org-text
            #:import-org-directory
