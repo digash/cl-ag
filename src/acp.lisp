@@ -23,12 +23,6 @@ over stdio or a controller socket connection."))
 (defvar *acp-servers-lock* (bt:make-lock "cl-ag-acp-servers")
   "Guards *ACP-SERVERS*.")
 
-(defvar *controller-kb* nil
-  "Optional local KB-SERVICE owned by the active controller when enabled.")
-
-(defvar *controller-job-manager* nil
-  "Optional JOB-MANAGER owned by the active controller for independent agent jobs.")
-
 (defun job-summary->json (summary)
   "Convert a JOB-SUMMARY-PLIST into a JSON object for ACP status responses."
   (json-object
@@ -701,22 +695,44 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
                                                              (format-session-usage session)))))
          t))
       ((string= trimmed "/status")
-       (acp-send-update server (session-id session)
-                        (json-object "sessionUpdate" "agent_message_chunk"
-                                     "content" (json-object
-                                                "type" "text"
-                                                "text" (format nil "cl-ag session=~a model=~a effort=~a mode=~a autocompact=~a cwd=~a messages=~d context=~d/~d tokens=~d/~d"
-                                                               (session-id session)
-                                                               (session-model session)
-                                                               (session-reasoning-effort session)
-                                                               *permission-mode*
-                                                               (if (session-autocompact-p session) "on" "off")
-                                                               (session-cwd session)
-                                                               (length (session-messages session))
-                                                               (session-context-used-tokens session)
-                                                               (model-context-window (session-model session))
-                                                               (session-input-tokens session)
-                                                               (session-output-tokens session)))))
+       (let* ((kb-summary
+                (if *controller-kb*
+                    (let* ((ctx (kb:make-client-context :actor "status"
+                                                        :project "default"
+                                                        :domain (kb:service-domain-of *controller-kb*)))
+                           (rep (kb:client-request *controller-kb*
+                                                   (list :v 1 :op :status :request "slash-status")
+                                                   ctx)))
+                      (if (getf rep :error)
+                          "offline"
+                          (format nil "online(seq=~d,claims=~d)"
+                                  (or (getf (getf rep :data) :seq) 0)
+                                  (or (getf (getf rep :data) :claims-count) 0))))
+                    "off"))
+              (jobs-summary
+                (if *controller-job-manager*
+                    (let* ((all (list-jobs *controller-job-manager*))
+                           (active (count :running all :key (lambda (j) (getf j :status)))))
+                      (format nil "~d/~d" active (length all)))
+                    "0/0")))
+         (acp-send-update server (session-id session)
+                          (json-object "sessionUpdate" "agent_message_chunk"
+                                       "content" (json-object
+                                                  "type" "text"
+                                                  "text" (format nil "cl-ag session=~a model=~a effort=~a mode=~a autocompact=~a cwd=~a messages=~d context=~d/~d tokens=~d/~d kb=~a jobs=~a"
+                                                                 (session-id session)
+                                                                 (session-model session)
+                                                                 (session-reasoning-effort session)
+                                                                 *permission-mode*
+                                                                 (if (session-autocompact-p session) "on" "off")
+                                                                 (session-cwd session)
+                                                                 (length (session-messages session))
+                                                                 (session-context-used-tokens session)
+                                                                 (model-context-window (session-model session))
+                                                                 (session-input-tokens session)
+                                                                 (session-output-tokens session)
+                                                                 kb-summary
+                                                                 jobs-summary)))))
        t)
       ((string= trimmed "/reset")
        (setf (session-messages session) nil
@@ -1218,7 +1234,7 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
        (if *controller-kb*
            (let* ((proj (or (gethash "project" params) "default"))
                   (ctx (kb:make-client-context :actor "acp-client" :project proj
-                                               :domain (kb:service-domain *controller-kb*)))
+                                               :domain (kb:service-domain-of *controller-kb*)))
                   (reply (kb:handle-json-request *controller-kb*
                                                  (json-object "v" 1 "op" "status" "request" (princ-to-string id))
                                                  ctx)))
@@ -1230,11 +1246,65 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
                   (req-payload (gethash "payload" params))
                   (ctx (kb:make-client-context :actor (or (gethash "actor" params) "acp-client")
                                                :project proj
-                                               :domain (kb:service-domain *controller-kb*)
+                                               :domain (kb:service-domain-of *controller-kb*)
                                                :provider-disclosable (not (null (gethash "providerDisclosable" params))))))
              (if (hash-table-p req-payload)
                  (acp-send-result server id (kb:handle-json-request *controller-kb* req-payload ctx))
                  (acp-send-error server id -32602 "_kb/request requires object params.payload.")))
+           (acp-send-error server id -32000 "KB service not active.")))
+      ((equal method "_kb/wiki-ingest")
+       (if *controller-kb*
+           (let* ((ctx (kb:make-client-context :actor (or (gethash "actor" params) "acp-client")
+                                               :project (or (gethash "project" params) "org-wiki")
+                                               :domain (kb:service-domain-of *controller-kb*)
+                                               :visibility :domain
+                                               :provider-disclosable nil))
+                  (res (kb-wiki-ingest *controller-kb* ctx
+                                       :title (gethash "title" params)
+                                       :body (gethash "body" params)
+                                       :source (or (gethash "source" params) "acp")
+                                       :supersedes (gethash "supersedes" params)
+                                       :todo (not (null (gethash "todo" params))))))
+             (acp-send-result server id (kb::sexp-value->json res)))
+           (acp-send-error server id -32000 "KB service not active.")))
+      ((equal method "_kb/wiki-query")
+       (if *controller-kb*
+           (let* ((ctx (kb:make-client-context :actor (or (gethash "actor" params) "acp-client")
+                                               :project (or (gethash "project" params) "org-wiki")
+                                               :domain (kb:service-domain-of *controller-kb*)
+                                               :visibility :domain
+                                               :for-provider nil))
+                  (res (kb-wiki-query *controller-kb* ctx
+                                      :query (or (gethash "query" params) "")
+                                      :project (gethash "project" params)
+                                      :predicate (gethash "predicate" params)
+                                      :open-actions-only (not (null (gethash "openActionsOnly" params)))
+                                      :limit (or (gethash "limit" params) 50))))
+             (acp-send-result server id (kb::sexp-value->json res)))
+           (acp-send-error server id -32000 "KB service not active.")))
+      ((equal method "_kb/wiki-lint")
+       (if *controller-kb*
+           (let* ((ctx (kb:make-client-context :actor "acp-client"
+                                               :project "org-wiki"
+                                               :domain (kb:service-domain-of *controller-kb*)
+                                               :visibility :domain
+                                               :for-provider nil))
+                  (res (kb-wiki-lint *controller-kb* ctx)))
+             (acp-send-result server id (kb::sexp-value->json res)))
+           (acp-send-error server id -32000 "KB service not active.")))
+      ((equal method "_kb/wiki-capture")
+       (if *controller-kb*
+           (let* ((ctx (kb:make-client-context :actor (or (gethash "actor" params) "acp-client")
+                                               :project "org-inbox"
+                                               :domain (kb:service-domain-of *controller-kb*)
+                                               :visibility :domain
+                                               :provider-disclosable nil))
+                  (res (kb-wiki-capture *controller-kb* ctx
+                                        :title (gethash "title" params)
+                                        :note (gethash "note" params)
+                                        :source (or (gethash "source" params) "emacs-capture")
+                                        :todo (not (null (gethash "todo" params))))))
+             (acp-send-result server id (kb::sexp-value->json res)))
            (acp-send-error server id -32000 "KB service not active.")))
       ((equal method "_jobs/start")
        (if *controller-job-manager*
@@ -1348,6 +1418,21 @@ accepting thread, or NIL when another controller holds the project."
          (worker (or worker (make-instance 'worker-client :cwd project))))
     (when (take-controller-lock state)
       (setf *worker-client* worker)
+      (unless *controller-kb*
+        (setf *controller-kb* (kb:user-kb-socket-path)))
+      (unless *controller-job-manager*
+        (let ((project-name (or (car (last (pathname-directory (uiop:ensure-directory-pathname project)))) "default")))
+          (setf *controller-job-manager*
+                (open-job-manager (format nil "~a/jobs" state)
+                                  :kb *controller-kb*
+                                  :kb-context (kb:make-client-context
+                                               :actor "controller"
+                                               :project project-name
+                                               :domain (kb:service-domain-of *controller-kb*)
+                                               :visibility :project
+                                               :provider-disclosable t
+                                               :origin "controller")
+                                  :operator-role-map *operator-role-map*))))
       (bt:make-thread (lambda ()
                         (handler-case (worker-start worker)
                           (error (condition)

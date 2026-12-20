@@ -113,6 +113,9 @@ traversal, parallel regex search, Linux /proc introspection, and protected-path 
            #:service-plans
            #:service-server-thread
            #:service-closed-p
+           #:service-domain-of
+           #:user-kb-store-dir
+           #:user-kb-socket-path
            #:queue-stale-p
            #:queue-pending)
   (:documentation "Durable Knowledge Base service speaking pure S-expressions internally and over its private Unix socket, with a thin JSON adapter only at external boundaries."))
@@ -329,13 +332,22 @@ and short package-local nicknames for all preloaded Guix Common Lisp libraries."
            #:import-consumer-pin
            #:parse-org-text
            #:import-org-directory
+           #:import-org-git-repo
            #:preview-org-publication
+           #:kb-wiki-ingest
+           #:kb-wiki-query
+           #:kb-wiki-lint
+           #:kb-wiki-capture
            #:build-context-packet
            #:context-delta-since
            ;; Independent jobs, isolation, escalation & discovery (Tickets F, G, J)
+           #:*controller-kb*
+           #:*controller-job-manager*
            #:*read-only-tool-names*
            #:*writer-tool-names*
            #:make-local-file-tool-specs
+           #:make-agent-tool-specs
+           #:make-kb-tool-specs
            #:open-job-manager
            #:start-agent-job
            #:get-job-status

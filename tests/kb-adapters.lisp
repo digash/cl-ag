@@ -188,11 +188,50 @@ Should never be traversed or read!
       (cl-ag::close-kb-service kb)
       (ignore-errors (uiop:delete-directory-tree (uiop:ensure-directory-pathname root) :validate t)))))
 
+(defun test-wiki-operations-and-dedup ()
+  "Verify Item 1.4 content-hashed Org dedup and Item 3.1 kb-wiki-ingest/query/lint/capture."
+  (let* ((root (format nil "/tmp/cl-ag-wiki-~d-~d" (sb-posix:getpid) (random 1000000 (make-random-state t))))
+         (kb (kb:open-service (format nil "~a/kb" root) :domain "wiki" :use-vg t))
+         (ctx (kb:make-client-context :actor "user" :project "org-wiki" :domain "wiki"
+                                      :visibility :domain :provider-disclosable nil)))
+    (unwind-protect
+         (progn
+           ;; Duplicate links on one Org page must deduplicate cleanly (0 duplicate triples!)
+           (let* ((org-text "* Notes\nSee [[https://criu.org/Checkpoint/Restore]] and [[https://criu.org/Checkpoint/Restore]]\n")
+                  (parsed (cl-ag:parse-org-text org-text :source-path "criu.org")))
+             (cl-ag::import-org-parsed-into-kb kb ctx parsed :page-label "criu.org" :source-id "org/criu.org" :revision "r1"))
+           ;; Ingest + supersede + capture + query + lint
+           (let* ((i1 (cl-ag:kb-wiki-ingest kb ctx :title "GPU quota policy" :body "Max 8 GPUs per job" :source "jira/ABC-1"))
+                  (i2 (cl-ag:kb-wiki-ingest kb ctx :title "GPU quota policy v2" :body "Raised to 16 GPUs"
+                                            :source "jira/ABC-2" :supersedes (getf i1 :claim-id) :todo t))
+                  (cap (cl-ag:kb-wiki-capture kb ctx :title "Follow up on S3 mount" :note "Check NVMe speed" :todo t))
+                  (q (cl-ag:kb-wiki-query kb ctx :query "GPU quota"))
+                  (q-todo (cl-ag:kb-wiki-query kb ctx :open-actions-only t))
+                  (lint (cl-ag:kb-wiki-lint kb ctx)))
+             (assert (stringp (getf i1 :claim-id)))
+             (assert (stringp (getf i2 :supersedes-claim)))
+             (assert (stringp (getf i2 :todo-claim)))
+             (assert (null (getf i2 :written-to-org-p)))
+             (assert (stringp (getf cap :claim-id)))
+             (assert (>= (getf q :count) 2))
+             (assert (>= (getf q-todo :count) 2))
+             ;; Zero jobs created from TODOs; zero duplicate triples!
+             (assert (zerop (hash-table-count (kb:service-attempts kb))))
+             (assert (null (getf lint :duplicate-triples)))
+             (assert (getf lint :ok-p)))
+           ;; Secret-bearing ingest is rejected!
+           (assert (handler-case
+                       (progn (cl-ag:kb-wiki-ingest kb ctx :title "Creds" :body "password=supersecret" :source "mail") nil)
+                     (cl-ag:contract-error () t))))
+      (kb:close-service kb)
+      (ignore-errors (uiop:delete-directory-tree (uiop:ensure-directory-pathname root) :validate t)))))
+
 (defun run-adapter-tests ()
   (test-i1-code-and-graphify)
   (test-i2-org-exclusions-moved-pages-and-preview)
   (test-i3-selective-context-blind-reviewer-and-disclosure)
-  (format t "PASS: all Ticket I (I1/I2/I3) adapter & selective context checks.~%")
+  (test-wiki-operations-and-dedup)
+  (format t "PASS: all Ticket I (I1/I2/I3) & Item 3.1 wiki checks.~%")
   t)
 
 (run-adapter-tests)

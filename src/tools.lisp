@@ -224,11 +224,184 @@ signalling POLICY-DENIED otherwise, and return the MCP result."
                       (rendered (if (hash-table-p res) (json:stringify res) (princ-to-string res))))
                  (wrap-tool-text "cl-ag-mcp" rendered :ok (not is-err)))))))
 
+(defun make-agent-tool-specs ()
+  "Build model-callable tools for launching, inspecting, and cancelling bounded isolated agent jobs.
+Never included in child read-only investigator tool scopes (preventing recursive spawning)."
+  (list
+   (make-tool-spec
+    :name "spawn_agent"
+    :kind "agent"
+    :description "Launch a bounded, isolated read-only investigator job and return its handle (jobId, attemptId, status)."
+    :parameters (schema-object
+                 (list "objective" (schema-prop "string" "Focused investigation goal.")
+                       "role" (schema-prop "string" "Role name (default: investigator).")
+                       "workId" (schema-prop "string" "Optional work ID for exclusive ownership.")
+                       "inputs" (json-object "type" "array" "items" (schema-prop "string" "Immutable input ID.")
+                                             "description" "Versioned input IDs.")
+                       "checks" (json-object "type" "array" "items" (schema-prop "string" "Check name.")
+                                             "description" "Required verification check names.")
+                       "maxCalls" (schema-prop "integer" "Optional call cap." "minimum" 1 "maximum" 32)
+                       "seconds" (schema-prop "integer" "Optional time cap in seconds." "minimum" 5 "maximum" 3600))
+                 '("objective"))
+    :handler (lambda (args)
+               (if (null *controller-job-manager*)
+                   (list :ok nil :text "Job manager not active.")
+                   (let* ((inputs-v (gethash "inputs" args))
+                          (checks-v (gethash "checks" args))
+                          (handle (funcall 'start-agent-job
+                                           *controller-job-manager*
+                                           :objective (gethash "objective" args)
+                                           :cwd (or *session-cwd* (fs:cwd))
+                                           :work-id (gethash "workId" args)
+                                           :parent-id *session-id*
+                                           :role (or (gethash "role" args) "investigator")
+                                           :mode :read-only
+                                           :inputs (when (vectorp inputs-v) (coerce inputs-v 'list))
+                                           :checks (when (vectorp checks-v) (coerce checks-v 'list))
+                                           :max-calls (gethash "maxCalls" args)
+                                           :seconds (gethash "seconds" args))))
+                     (list :ok t :text (sexp->string handle))))))
+   (make-tool-spec
+    :name "job_status"
+    :kind "read"
+    :description "Inspect status/result of one independent agent job by jobId, or list all jobs if omitted."
+    :parameters (schema-object
+                 (list "jobId" (schema-prop "string" "Optional job ID; omit to list all jobs.")))
+    :handler (lambda (args)
+               (let ((jid (gethash "jobId" args)))
+                 (if (and (stringp jid) (plusp (length jid)))
+                     (let ((data (funcall 'get-job-status *controller-job-manager* jid)))
+                       (if data
+                           (list :ok t :text (sexp->string data))
+                           (list :ok nil :text (format nil "Unknown jobId: ~a" jid))))
+                     (list :ok t :text (sexp->string (funcall 'list-jobs *controller-job-manager*)))))))
+   (make-tool-spec
+    :name "job_cancel"
+    :kind "other"
+    :description "Cancel a running independent agent job cleanly without affecting sibling jobs."
+    :parameters (schema-object
+                 (list "jobId" (schema-prop "string" "Job ID to cancel."))
+                 '("jobId"))
+    :handler (lambda (args)
+               (let* ((jid (gethash "jobId" args))
+                      (ok (funcall 'cancel-job *controller-job-manager* jid)))
+                 (list :ok (not (null ok))
+                       :text (if ok (format nil "Cancelled job ~a." jid)
+                                 (format nil "Unknown jobId: ~a" jid))))))))
+
+(defun tool-kb-context (&key (for-provider t))
+  "Build connection-derived KB client context for model-invoked KB tools."
+  (let* ((cwd (or *session-cwd* (fs:cwd)))
+         (project (or (car (last (pathname-directory (uiop:ensure-directory-pathname cwd)))) "default")))
+    (kb:make-client-context :actor (or *session-id* "session")
+                            :project project
+                            :domain (kb:service-domain-of *controller-kb*)
+                            :allowed-projects (list project "instructions" "default")
+                            :visibility :project
+                            :provider-disclosable t
+                            :for-provider for-provider
+                            :origin "agent-tool")))
+
+(defun make-kb-tool-specs ()
+  "Build model-callable tools for querying, observing, and explaining claims in the shared KB.
+Enforces connection-derived provenance and provider-disclosure visibility."
+  (list
+   (make-tool-spec
+    :name "kb_query"
+    :kind "search"
+    :description "Query the shared knowledge base (lookup claims, search wiki entries, or check KB status)."
+    :parameters (schema-object
+                 (list "query" (schema-prop "string" "Optional substring query across headings/values/sources.")
+                       "subject" (schema-prop "string" "Optional exact subject IRI.")
+                       "predicate" (schema-prop "string" "Optional compact predicate (e.g. earl:outcome, prov:used, org:heading).")
+                       "project" (schema-prop "string" "Optional project filter.")
+                       "limit" (schema-prop "integer" "Max results (default 25)." "minimum" 1 "maximum" 100)))
+    :handler (lambda (args)
+               (let* ((ctx (tool-kb-context :for-provider t))
+                      (q (gethash "query" args))
+                      (lim (or (gethash "limit" args) 25))
+                      (res (if (and (stringp q) (plusp (length q)))
+                               (funcall 'kb-wiki-query *controller-kb* ctx
+                                        :query q
+                                        :project (gethash "project" args)
+                                        :predicate (gethash "predicate" args)
+                                        :limit lim)
+                               (kb:client-request
+                                *controller-kb*
+                                (list :v 1 :op :lookup
+                                      :request (format nil "tool-lu-~d" (get-universal-time))
+                                      :data (list :subject (gethash "subject" args)
+                                                  :predicate (gethash "predicate" args)
+                                                  :project (gethash "project" args)
+                                                  :limit lim))
+                                ctx))))
+                 (wrap-tool-text "cl-ag-kb" (sexp->string res) :ok (null (getf res :error))))))
+   (make-tool-spec
+    :name "kb_observe"
+    :kind "edit"
+    :description "Publish one validated v1 observation claim to the shared KB (actor/project/origin are service-derived)."
+    :parameters (schema-object
+                 (list "subject" (schema-prop "string" "Entity ID or canonical IRI.")
+                       "predicate" (schema-prop "string" "Compact vocabulary predicate (e.g. earl:outcome, prov:used).")
+                       "object" (schema-prop "string" "Entity ID/IRI or literal value.")
+                       "literal" (schema-prop "boolean" "True when object is a string literal rather than an entity IRI.")
+                       "source" (schema-prop "string" "Source identifier (e.g. verifier name or file).")
+                       "revision" (schema-prop "string" "Source revision or commit SHA.")
+                       "environment" (schema-prop "string" "Execution environment identifier."))
+                 '("subject" "predicate" "object" "source" "revision" "environment"))
+    :handler (lambda (args)
+               (let* ((ctx (tool-kb-context :for-provider t))
+                      (obj (if (gethash "literal" args)
+                               (list :literal (gethash "object" args) :datatype "xsd:string")
+                               (gethash "object" args)))
+                      (req-id (format nil "tool-obs-~a-~d"
+                                      (subseq (sha256-hex (format nil "~a|~a|~a|~a"
+                                                                  (gethash "subject" args)
+                                                                  (gethash "predicate" args)
+                                                                  (gethash "object" args)
+                                                                  (gethash "revision" args)))
+                                              0 12)
+                                      (get-universal-time)))
+                      (res (kb:client-request
+                            *controller-kb*
+                            (list :v 1 :op :observe :request req-id
+                                  :data (list :attempt (or *session-id* "session")
+                                              :subject (gethash "subject" args)
+                                              :predicate (gethash "predicate" args)
+                                              :object obj
+                                              :source (gethash "source" args)
+                                              :revision (gethash "revision" args)
+                                              :environment (gethash "environment" args)
+                                              :at (iso-timestamp)))
+                            ctx)))
+                 (list :ok (null (getf res :error)) :text (sexp->string res)))))
+   (make-tool-spec
+    :name "kb_explain"
+    :kind "read"
+    :description "Explain a KB claim by ID (returns conclusion by default; set expand=true for premises, rule, and disputes)."
+    :parameters (schema-object
+                 (list "claim" (schema-prop "string" "Claim ID (e.g. c1).")
+                       "expand" (schema-prop "boolean" "Expand full premises, rule version, and disputes."))
+                 '("claim"))
+    :handler (lambda (args)
+               (let* ((ctx (tool-kb-context :for-provider t))
+                      (res (kb:client-request
+                            *controller-kb*
+                            (list :v 1 :op :explain
+                                  :request (format nil "tool-ex-~a-~d" (gethash "claim" args) (get-universal-time))
+                                  :data (list :claim (gethash "claim" args)
+                                              :expand (not (null (gethash "expand" args)))))
+                            ctx)))
+                 (list :ok (null (getf res :error)) :text (sexp->string res)))))))
+
 (defun default-tools ()
-  "Return the active TOOL-SPEC list: *TOOL-SCOPE* when set, else the nine standard tools,
-without the MCP tools when no MCP server is configured."
+  "Return the active TOOL-SPEC list: *TOOL-SCOPE* when set, else the nine standard tools
+(without MCP tools when no MCP server is configured), plus controller agent/KB tools when active."
   (let ((specs (or *tool-scope*
-                   (append (make-file-tool-specs) (make-system-tool-specs)))))
+                   (append (make-file-tool-specs)
+                           (make-system-tool-specs)
+                           (when *controller-job-manager* (make-agent-tool-specs))
+                           (when *controller-kb* (make-kb-tool-specs))))))
     (if (and (null *tool-scope*)
              *mcp-manager*
              (zerop (hash-table-count (mcp-servers *mcp-manager*))))

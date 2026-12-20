@@ -321,11 +321,60 @@ configurations on D's held-out cases against D's private independent oracle."
       (cleanup-synthetic-workspace ws)
       (ignore-errors (uiop:delete-directory-tree (uiop:ensure-directory-pathname root) :validate t)))))
 
+(defun test-model-callable-agent-and-kb-tools ()
+  "Verify Item 2.1 model-callable tools (spawn_agent, job_status, job_cancel, kb_query, kb_observe, kb_explain)
+and Item 1.2 socket-backed controller KB + /status reporting."
+  (let* ((root (format nil "/tmp/cl-ag-tools-21-~d-~d" (sb-posix:getpid) (random 1000000 (make-random-state t))))
+         (kb (kb:open-service (format nil "~a/kb" root) :domain "default" :use-vg nil))
+         (sock (kb:start-socket-server kb))
+         (mgr (cl-ag:open-job-manager (format nil "~a/jobs" root) :kb sock))
+         (cl-ag:*controller-kb* sock)
+         (cl-ag:*controller-job-manager* mgr)
+         (cl-ag:*session-cwd* root)
+         (cl-ag::*session-id* "sess-tool-test"))
+    (unwind-protect
+         (let ((specs (cl-ag:default-tools)))
+           (dolist (name '("spawn_agent" "job_status" "job_cancel" "kb_query" "kb_observe" "kb_explain"))
+             (assert (find name specs :key #'cl-ag::tool-spec-name :test #'string=) nil "Missing tool ~a" name))
+           ;; Observe via kb_observe over Unix socket, query via kb_query, explain via kb_explain
+           (let* ((r-obs (cl-ag:execute-tool
+                          "kb_observe"
+                          (cl-ag:json-object "subject" "urn:cl-ag:test:s1" "predicate" "earl:outcome"
+                                             "object" "earl:passed" "source" "tool-test"
+                                             "revision" "r1" "environment" "env1")
+                          specs))
+                  (obs-sexp (cl-ag:parse-bounded-sexp (getf r-obs :text)))
+                  (cid (getf (getf obs-sexp :data) :claim))
+                  (r-q (cl-ag:execute-tool "kb_query" (cl-ag:json-object "predicate" "earl:outcome") specs))
+                  (r-ex (cl-ag:execute-tool "kb_explain" (cl-ag:json-object "claim" cid "expand" t) specs)))
+             (assert (getf r-obs :ok))
+             (assert (stringp cid))
+             (assert (getf r-q :ok))
+             (assert (search "earl:passed" (getf r-q :text)))
+             (assert (getf r-ex :ok))
+             (assert (search cid (getf r-ex :text))))
+           ;; Inspect /status over ACP with socket-backed KB online!
+           (let* ((in (make-string-input-stream
+                       (format nil "~a~%~a~%"
+                               (json:stringify (cl-ag:json-object "jsonrpc" "2.0" "id" 1 "method" "session/new"
+                                                                  "params" (cl-ag:json-object "cwd" root)))
+                               (json:stringify (cl-ag:json-object "jsonrpc" "2.0" "id" 2 "method" "_kb/status")))))
+                  (out (make-string-output-stream)))
+             (cl-ag:run-acp-server :input in :output out :synchronous-p t)
+             (let ((text (get-output-stream-string out)))
+               (assert (search "\"seq\":1" text))))
+           ;; Check job_status returns valid list when empty
+           (let ((r-js (cl-ag:execute-tool "job_status" (cl-ag:json-object) specs)))
+             (assert (getf r-js :ok))))
+      (kb:close-service kb)
+      (ignore-errors (uiop:delete-directory-tree (uiop:ensure-directory-pathname root) :validate t)))))
+
 (defun run-e2e-tests ()
   (test-public-fixture-table)
   (test-ticket-g-end-to-end-demonstration)
   (test-ticket-j-discovery-and-held-out-comparison)
-  (format t "PASS: all Tickets D, G, and J end-to-end checks (with VivaceGraph 5.1.0).~%")
+  (test-model-callable-agent-and-kb-tools)
+  (format t "PASS: all Tickets D, G, J & Items 1.2/2.1 end-to-end checks (with VivaceGraph 5.1.0).~%")
   t)
 
 (run-e2e-tests)

@@ -11,6 +11,12 @@
 (defvar *active-attempt-budget* nil
   "Dynamically bound ATTEMPT-BUDGET active during an assigned INVOKE call, or NIL for ordinary sessions.")
 
+(defvar *controller-kb* nil
+  "Optional local KB:SERVICE or Unix socket path owned/used by the active controller.")
+
+(defvar *controller-job-manager* nil
+  "Optional JOB-MANAGER owned by the active controller for independent agent jobs.")
+
 (defvar *invoke-depth* 0
   "Current recursion depth of nested INVOKE calls.")
 

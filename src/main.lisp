@@ -214,10 +214,10 @@ could not be opened."
            (bt:join-thread thread)))
        (sb-ext:exit :code 0))
       (:kb
-       (let* ((store (or (getf opts :store-dir)
-                         (format nil "~a/kb" (worker-state-directory (fs:realpath-resolve (getf opts :cwd))))))
+       (let* ((store (or (getf opts :store-dir) (kb:user-kb-store-dir)))
+              (sock-path (or (getf opts :socket) (kb:user-kb-socket-path)))
               (kb (kb:open-service store :domain (getf opts :domain)))
-              (sock (kb:start-socket-server kb :socket-path (getf opts :socket))))
+              (sock (kb:start-socket-server kb :socket-path sock-path)))
          (format t "cl-ag KB service (S-expression socket) listening on ~a (domain=~a, store=~a)~%"
                  sock (kb:service-domain kb) store)
          (finish-output)

@@ -371,15 +371,17 @@ so unknown side effects are NEVER blindly redispatched."
             (job-hypothesis-truth job) hypothesis-truth
             (job-error-message job) note)
       (persist-job-unlocked manager job)
-      ;; Report reconciled outcome to KB if attached
+      ;; Report reconciled outcome to KB if attached (works for in-process service or socket path)
       (when (jm-kb manager)
-        (kb:report (jm-kb manager) (jm-kb-context manager)
-                   :request (format nil "reconcile-~a-~d" job-id (get-universal-time))
-                   :attempt (job-attempt-id job)
-                   :expected-version (job-attempt-version job)
-                   :status status
-                   :hypothesis-truth hypothesis-truth
-                   :summary note))
+        (kb:client-request (jm-kb manager)
+                           (list :v 1 :op :report
+                                 :request (format nil "reconcile-~a-~d" job-id (get-universal-time))
+                                 :data (list :attempt (job-attempt-id job)
+                                             :expected-version (job-attempt-version job)
+                                             :status status
+                                             :hypothesis-truth hypothesis-truth
+                                             :summary note))
+                           (jm-kb-context manager)))
       (job-summary-plist job))))
 
 (defun wait-for-job (manager job-id &key (timeout 30))
@@ -445,18 +447,21 @@ Git worktree and state directory). Refuses empty/NIL tool scopes."
       (setf worktree-dir (format nil "~a/worktrees/~a" (string-right-trim "/" (jm-state-dir manager)) job-id))
       (setf effective-cwd (create-isolated-worktree base-cwd worktree-dir (or base-ref "HEAD"))))
     (ensure-directories-exist (format nil "~a/.keep" job-state-dir))
-    ;; Claim durable attempt & reservation against KB if attached
+    ;; Claim durable attempt & reservation against KB if attached (in-process service or socket path)
     (when (jm-kb manager)
-      (let ((reply (kb:claim (jm-kb manager) (jm-kb-context manager)
-                             :request (format nil "claim-~a" job-id)
-                             :work-id wid
-                             :attempt attempt-id
-                             :run run-id
-                             :role role
-                             :exclusive exclusive
-                             :replicate replicate
-                             :input-digest (or input-digest "")
-                             :check (or (first checks) ""))))
+      (let ((reply (kb:client-request
+                    (jm-kb manager)
+                    (list :v 1 :op :claim
+                          :request (format nil "claim-~a" job-id)
+                          :data (list :work-id wid
+                                      :attempt attempt-id
+                                      :run run-id
+                                      :role role
+                                      :exclusive exclusive
+                                      :replicate replicate
+                                      :input-digest (or input-digest "")
+                                      :check (or (first checks) "")))
+                    (jm-kb-context manager))))
         (when (getf reply :error)
           (when worktree-dir (remove-isolated-worktree base-cwd worktree-dir))
           (error 'cl-ag-error :format-control "KB claim rejected for ~a: ~a (~a)"
@@ -567,15 +572,18 @@ Git worktree and state directory). Refuses empty/NIL tool scopes."
                  ;; Report completion back to KB if attached
                  (when (jm-kb manager)
                    (ignore-errors
-                     (kb:report (jm-kb manager) (jm-kb-context manager)
-                                :request (format nil "report-~a" job-id)
-                                :attempt attempt-id
-                                :expected-version attempt-ver
-                                :status (job-status job)
-                                :hypothesis-truth (job-hypothesis-truth job)
-                                :calls (or (getf (job-usage job) :calls) 0)
-                                :usd (or (getf (job-usage job) :usd) 0.0d0)
-                                :summary (job-result job))))))
+                     (kb:client-request
+                      (jm-kb manager)
+                      (list :v 1 :op :report
+                            :request (format nil "report-~a" job-id)
+                            :data (list :attempt attempt-id
+                                        :expected-version attempt-ver
+                                        :status (job-status job)
+                                        :hypothesis-truth (job-hypothesis-truth job)
+                                        :calls (or (getf (job-usage job) :calls) 0)
+                                        :usd (or (getf (job-usage job) :usd) 0.0d0)
+                                        :summary (job-result job)))
+                      (jm-kb-context manager))))))
              :name (format nil "cl-ag-job-~a" job-id)))
       (job-summary-plist job))))
 

@@ -982,9 +982,27 @@ Returns a pure S-expression reply plist."
      (coerce (mapcar #'sexp-value->json val) 'vector))
     (t val)))
 
-(defun handle-json-request (kb req-or-json ctx)
+(defun user-kb-store-dir ()
+  "Return the shared user-level durable KB store directory under XDG_STATE_HOME/cl-ag/kb."
+  (let ((base (or (posix:getenv "XDG_STATE_HOME")
+                  (format nil "~a/.local/state" (or (posix:getenv "HOME") "/tmp")))))
+    (format nil "~a/cl-ag/kb" (string-right-trim "/" base))))
+
+(defun user-kb-socket-path ()
+  "Return the shared user-level KB Unix domain socket path under XDG_STATE_HOME/cl-ag/kb.sock."
+  (let ((base (or (posix:getenv "XDG_STATE_HOME")
+                  (format nil "~a/.local/state" (or (posix:getenv "HOME") "/tmp")))))
+    (format nil "~a/cl-ag/kb.sock" (string-right-trim "/" base))))
+
+(defun service-domain-of (kb-or-socket)
+  "Return the domain name of KB-OR-SOCKET (a SERVICE struct or socket path string)."
+  (if (typep kb-or-socket 'service)
+      (service-domain kb-or-socket)
+      "default"))
+
+(defun handle-json-request (kb-or-socket req-or-json ctx)
   "External JSON edge adapter for ACP / non-Lisp JSON callers ONLY.
-Translates JSON -> pure S-expression -> HANDLE-REQUEST -> JSON."
+Accepts an in-process SERVICE or a Unix socket path string, routing through CLIENT-REQUEST."
   (handler-case
       (let* ((obj (if (stringp req-or-json)
                       (cl-ag:parse-bounded-json req-or-json)
@@ -993,7 +1011,7 @@ Translates JSON -> pure S-expression -> HANDLE-REQUEST -> JSON."
         ;; Convert :op string to keyword for internal sexp dispatch
         (when (stringp (getf sexp-req :op))
           (setf (getf sexp-req :op) (json-key->wire-kw (getf sexp-req :op))))
-        (sexp-value->json (handle-request kb sexp-req ctx)))
+        (sexp-value->json (client-request kb-or-socket sexp-req ctx)))
     (cl-ag:contract-error (c)
       (sexp-value->json (error-reply "" (cl-ag::contract-error-code c) (princ-to-string c))))
     (error (c)

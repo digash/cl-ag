@@ -25,15 +25,21 @@
                   :attempt :subject :predicate :object :source :environment :at :recorded-at
                   :valid-at :claim-key :claims :claim :id :standing :current :retracted
                   :rule-id :rule-version :rule :premises :disputes :disputed :expanded :expand
+                  :conclusion
                   :project :domain :visibility :origin :actor :seq :next-cursor :has-more
                   :latest-seq :since :limit :events :truncated :snapshot-seq :include-retracted
                   ;; Literal / entity refs
                   :kind :literal :datatype :iri :entity :value :raw :repo
                   ;; Work claims, attempts & budgets
-                  :work-id :run :role :exclusive :replicate :reused :input-digest :check :checks
+                  :work-id :run :run-id :role :exclusive :replicate :reused :input-digest :check :checks
+                  :job-id :attempt-id :attempt-version :cwd :result :usage :created-at
                   :budget :run-budget :calls :seconds :usd :reserve-calls :reserve-usd
                   :expected-version :hypothesis-truth :summary :owner :updated-at :started-at
                   :claims-count :disputes-count :attempts :version :parent-version
+                  ;; Wiki operations
+                  :title :note :supersedes :supersedes-claim :todo :todo-claim :written-to-org-p
+                  :preview :query :count :results :ok-p :active-claims :retracted-claims
+                  :duplicate-triples :dangling-links :target :open-actions-only
                   ;; Plans & rules
                   :plan :objective :tasks :goal :requires :inputs :assumptions :affected-tasks
                   :head :body :payload :scope :rationale :proposal :proposed :active :inactive
