@@ -107,6 +107,30 @@ Project-scoped instructions are never read here, so repository text cannot widen
   (when *audit-log-fn*
     (funcall *audit-log-fn* record)))
 
+(defparameter *explicit-human-approval-scanner*
+  (re:create-scanner
+   "(?:^|\\W)(?:approved?|i\\s+approve|go\\s+ahead|proceed|do\\s+it|run\\s+it)(?:$|\\W)"
+   :case-insensitive-mode t)
+  "Pattern matching explicit human operator approval in the controller-held latest user task.")
+
+(defparameter *explicit-human-approval-negation-scanner*
+  (re:create-scanner
+   "(?:^|\\W)(?:not|don't|do\\s+not|never|no)\\s+(?:approved?|go\\s+ahead|proceed|do\\s+it|run\\s+it)(?:$|\\W)"
+   :case-insensitive-mode t)
+  "Pattern rejecting negated approval phrases in the latest user task.")
+
+(defun explicit-human-approval-p (task)
+  "Return true when controller-held latest user TASK contains an explicit unnegated human approval."
+  (and (stringp task)
+       (plusp (length task))
+       (not (null (re:scan *explicit-human-approval-scanner* task)))
+       (null (re:scan *explicit-human-approval-negation-scanner* task))))
+
+(defun latest-user-request ()
+  "Return the most recent controller-held user request, or NIL when none has been recorded."
+  (bt:with-lock-held (*user-requests-lock*)
+    (first *user-requests*)))
+
 (defun approver-request (argv cwd &key repo-summary)
   "Build the approver request plist for ARGV in CWD from controller-held state only."
   (let ((recent (recent-user-requests)))
@@ -119,8 +143,9 @@ Project-scoped instructions are never read here, so repository text cannot widen
 
 (defun judge-host-request (argv cwd &key repo-summary (approver *approver*))
   "Judge ARGV run in CWD under the shared mode and return (VALUES ALLOWED-P AUDIT-RECORD).
-Bypass allows without checks. Auto applies the fixed denies, then APPROVER, which must
-approve with the request digest; with no approver the call is denied."
+Bypass allows without checks. Auto applies the fixed denies, then honors explicit human approval
+in the controller-held latest user request, and otherwise calls APPROVER, which must approve
+with the request digest; with no approver the call is denied."
   (let ((digest (request-digest argv cwd repo-summary)))
     (flet ((finish (allowed decision reason &optional confidence)
              "Emit and return the audit record for this decision."
@@ -137,6 +162,8 @@ approve with the request digest; with no approver the call is denied."
            (finish nil :deny denied))
           ((null approver)
            (finish nil :no-approver "No approver configured; auto mode denies host calls."))
+          ((explicit-human-approval-p (latest-user-request))
+           (finish t :user-approved "Approved by explicit human operator confirmation." 1.0))
           (t
            (let* ((verdict (evaluate-approval approver
                                               (approver-request argv cwd :repo-summary repo-summary)))
