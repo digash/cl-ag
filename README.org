@@ -229,10 +229,11 @@ output to the controller over the Unix socket =controller.sock= in the
 project's state directory. The project is the directory given by =--cwd=,
 by default the working directory. Running =cl-ag --acp= by hand starts the
 image the same way. The terminal REPL (=cl-ag=) and =cl-ag -p= are clients of
-the same controller, speaking ACP to it over the socket. The controller and the image stay up when the last
-client disconnects, until =cl-ag --kill= dumps the image and stops it and
-its controller; it takes =--cwd= like =--acp=. The controller logs to
-=controller.log= in the state directory.
+the same controller, speaking ACP to it over the socket. When the last
+client disconnects (for example when closing =agent-shell=), the controller
+stops the project's image and exits. =cl-ag --kill= dumps the image and
+stops it and its controller while clients are connected; it takes =--cwd=
+like =--acp=. The controller logs to =controller.log= in the state directory.
 
 #+begin_src sh
 cl-ag --kill --cwd ~/src/project

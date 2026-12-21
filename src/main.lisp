@@ -112,7 +112,8 @@
 Options:~%~
   --acp                  Speak ACP over stdio (for agent-shell), relayed to the project's~%~
                          controller, which this starts with its Lisp image when none runs~%~
-  --controller           Run the project's controller and image until killed (started by --acp)~%~
+  --controller           Run the project's controller and image until the last client disconnects~%~
+                         or --kill arrives (started by --acp)~%~
   --kb                   Run the local durable Knowledge Base NDJSON socket service~%~
   --kill                 Dump the project's image, then stop it and its controller~%~
   --worker               Run the SBCL evaluator worker (normally inside its Guix container)~%~

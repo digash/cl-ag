@@ -547,11 +547,14 @@ none for *DUMP-IDLE-SECONDS*."
          (zerop (hash-table-count (worker-pending client)))
          (>= (- (get-universal-time) (worker-active-at client)) *dump-idle-seconds*))))
 
-(defun dump-when-idle (client)
-  "Check every 10 seconds, forever, whether CLIENT's image is idle, and dump it when it is."
-  (loop (sleep 10)
-        (when (worker-idle-p client)
-          (worker-dump-logged client))))
+(defun dump-when-idle (client &optional stop-fn)
+  "Check every 10 seconds, until STOP-FN returns true, whether CLIENT's image is idle, and dump it
+when it is."
+  (loop until (and stop-fn (funcall stop-fn))
+        do (sleep 10)
+           (when (and (not (and stop-fn (funcall stop-fn)))
+                      (worker-idle-p client))
+             (worker-dump-logged client))))
 
 (defun format-worker-frame (frame)
   "Format a decoded worker NDJSON result FRAME into (VALUES TEXT OK-P IMAGES DIFF CHANGE), where

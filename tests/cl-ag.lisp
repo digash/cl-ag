@@ -2652,9 +2652,10 @@ up to and including its reply, newest first."
           return (reverse frames)))
 
 (defun check-controller-and-relay (root)
-  "Verify that relayed ACP clients of one project share one controller and image: a definition
-made by one client's session is seen by the other's and by a later -p client, a mode chosen by
-one is announced to the other, and the image outlives every client."
+  "Verify that relayed ACP clients of one project share one controller and image while connected:
+a definition made by one client's session is seen by the other's and by a -p client, a mode chosen
+by one is announced to the other, the controller stays up while another client remains, and shuts
+down cleanly when the last client disconnects or on `_image/kill`."
   (let* ((dir (string-right-trim "/" (namestring root)))
          (project (format nil "~a/shared-project" dir))
          (old-state (sb-posix:getenv "XDG_STATE_HOME"))
@@ -2677,59 +2678,73 @@ one is announced to the other, and the image outlives every client."
     (unwind-protect
          (progn
            (sb-posix:setenv "XDG_STATE_HOME" (format nil "~a/state" dir) 1)
-           (let ((worker cl-ag:*worker-client*)
-                 (controller (cl-ag:start-controller project :llm-factory factory
-                                                             :worker cl-ag:*worker-client*)))
-             (assert controller)
-             (multiple-value-bind (to-a from-a thread-a) (open-relay project)
-               (multiple-value-bind (to-b from-b thread-b) (open-relay project)
-                 (let ((sid-a (cl-ag::json-get (car (last (relay-request to-a from-a 1 "session/new"
-                                                                         (cl-ag:json-object "cwd" project))))
-                                               "result" "sessionId"))
-                       (sid-b (cl-ag::json-get (car (last (relay-request to-b from-b 1 "session/new"
-                                                                         (cl-ag:json-object "cwd" project))))
-                                               "result" "sessionId")))
-                   (relay-request to-a from-a 2 "session/prompt"
-                                  (cl-ag:json-object "sessionId" sid-a "prompt"
-                                                     (vector (cl-ag:json-object "type" "text" "text" "define it"))))
-                   (let ((frames (relay-request to-b from-b 2 "session/prompt"
-                                                (cl-ag:json-object "sessionId" sid-b "prompt"
-                                                                   (vector (cl-ag:json-object "type" "text" "text" "use it"))))))
-                     (assert (some (lambda (f)
-                                     (and (equal "tool_call_update" (cl-ag::json-get f "params" "update" "sessionUpdate"))
-                                          (search "=> 42" (json:stringify f))))
-                                   frames)))
-                   (relay-request to-a from-a 3 "session/set_mode"
-                                  (cl-ag:json-object "sessionId" sid-a "modeId" "bypassPermissions"))
-                   (assert (loop for frame = (json:parse (read-line from-b))
-                                 thereis (and (equal "current_mode_update"
-                                                     (cl-ag::json-get frame "params" "update" "sessionUpdate"))
-                                              (equal sid-b (cl-ag::json-get frame "params" "sessionId")))))
-                   (close to-a)
-                   (close to-b)
-                   (bt:join-thread thread-a)
-                   (bt:join-thread thread-b)
-                   (let ((printed (with-output-to-string (*standard-output*)
-                                    (assert (cl-ag::run-cli-client
-                                             (cl-ag::parse-cli-args (list "-p" "use it" "--cwd" project)))))))
-                     (assert (search "=> 42" printed)))
-                   (assert (eq worker cl-ag:*worker-client*))
-                   (assert (cl-ag-worker:context sid-a))
-                   (assert (cl-ag-worker:context sid-b)))))
-             (assert (null (cl-ag:kill-controller (format nil "~a/" dir))))
-             (let ((stopped nil))
-               (sb-int:encapsulate 'cl-ag::stop-controller 'test
-                                   (lambda (function)
-                                     (declare (ignore function))
-                                     (setf stopped t)))
-               (unwind-protect
-                    (let ((reply (cl-ag:kill-controller project)))
-                      (loop repeat 100 until stopped do (sleep 0.01))
-                      (assert stopped)
-                      (assert (not (cl-ag::json-get reply "result" "dumped")))
-                      (assert (search "not running" (cl-ag::json-get reply "result" "reason"))))
-                 (sb-int:unencapsulate 'cl-ag::stop-controller 'test)))
-             (bt:destroy-thread controller)))
+           (let ((stopped 0))
+             (sb-int:encapsulate 'cl-ag::stop-controller 'test
+                                 (lambda (function)
+                                   (declare (ignore function))
+                                   (incf stopped)))
+             (unwind-protect
+                  (let* ((worker cl-ag:*worker-client*)
+                         (state (cl-ag::worker-state-directory (cl-ag-fs:realpath-resolve project)))
+                         (sock-path (cl-ag::controller-socket-path state))
+                         (controller (cl-ag:start-controller project :llm-factory factory
+                                                                     :worker cl-ag:*worker-client*)))
+                    (assert controller)
+                    (multiple-value-bind (to-a from-a thread-a) (open-relay project)
+                      (multiple-value-bind (to-b from-b thread-b) (open-relay project)
+                        (let ((sid-a (cl-ag::json-get (car (last (relay-request to-a from-a 1 "session/new"
+                                                                                (cl-ag:json-object "cwd" project))))
+                                                      "result" "sessionId"))
+                              (sid-b (cl-ag::json-get (car (last (relay-request to-b from-b 1 "session/new"
+                                                                                (cl-ag:json-object "cwd" project))))
+                                                      "result" "sessionId")))
+                          (relay-request to-a from-a 2 "session/prompt"
+                                         (cl-ag:json-object "sessionId" sid-a "prompt"
+                                                            (vector (cl-ag:json-object "type" "text" "text" "define it"))))
+                          (let ((frames (relay-request to-b from-b 2 "session/prompt"
+                                                       (cl-ag:json-object "sessionId" sid-b "prompt"
+                                                                          (vector (cl-ag:json-object "type" "text" "text" "use it"))))))
+                            (assert (some (lambda (f)
+                                            (and (equal "tool_call_update" (cl-ag::json-get f "params" "update" "sessionUpdate"))
+                                                 (search "=> 42" (json:stringify f))))
+                                          frames)))
+                          (relay-request to-a from-a 3 "session/set_mode"
+                                         (cl-ag:json-object "sessionId" sid-a "modeId" "bypassPermissions"))
+                          (assert (loop for frame = (json:parse (read-line from-b))
+                                        thereis (and (equal "current_mode_update"
+                                                            (cl-ag::json-get frame "params" "update" "sessionUpdate"))
+                                                     (equal sid-b (cl-ag::json-get frame "params" "sessionId")))))
+                          (close to-a)
+                          (bt:join-thread thread-a)
+                          (sleep 0.05)
+                          (assert (zerop stopped))
+                          (let ((printed (with-output-to-string (*standard-output*)
+                                           (assert (cl-ag::run-cli-client
+                                                    (cl-ag::parse-cli-args (list "-p" "use it" "--cwd" project)))))))
+                            (assert (search "=> 42" printed)))
+                          (assert (zerop stopped))
+                          (assert (eq worker cl-ag:*worker-client*))
+                          (assert (cl-ag-worker:context sid-a))
+                          (assert (cl-ag-worker:context sid-b))
+                          (close to-b)
+                          (bt:join-thread thread-b))))
+                    (loop repeat 100 until (= stopped 1) do (sleep 0.01))
+                    (assert (= stopped 1))
+                    (bt:join-thread controller)
+                    (assert (not (probe-file sock-path)))
+                    (assert (null (cl-ag:kill-controller project)))
+                    (assert (null (cl-ag:kill-controller (format nil "~a/" dir))))
+                    (let ((controller-2 (cl-ag:start-controller project :llm-factory factory
+                                                                        :worker cl-ag:*worker-client*)))
+                      (assert controller-2)
+                      (let ((reply (cl-ag:kill-controller project)))
+                        (loop repeat 100 until (= stopped 2) do (sleep 0.01))
+                        (assert (= stopped 2))
+                        (bt:join-thread controller-2)
+                        (assert (not (probe-file sock-path)))
+                        (assert (not (cl-ag::json-get reply "result" "dumped")))
+                        (assert (search "not running" (cl-ag::json-get reply "result" "reason"))))))
+               (sb-int:unencapsulate 'cl-ag::stop-controller 'test))))
       (cl-ag:set-permission-mode old-mode)
       (if old-state (sb-posix:setenv "XDG_STATE_HOME" old-state 1) (sb-posix:unsetenv "XDG_STATE_HOME")))))
 

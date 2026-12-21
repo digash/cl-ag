@@ -23,6 +23,24 @@ over stdio or a controller socket connection."))
 (defvar *acp-servers-lock* (bt:make-lock "cl-ag-acp-servers")
   "Guards *ACP-SERVERS*.")
 
+(defvar *controller-lock-fd* nil
+  "File descriptor holding this process's lock on its project's controller.lock.")
+
+(defvar *controller-state-lock* (bt:make-lock "cl-ag-controller-state")
+  "Guards controller client accounting and shutdown state.")
+
+(defvar *controller-clients* 0
+  "Number of ACP clients currently connected to this controller.")
+
+(defvar *controller-stopping* nil
+  "True once this controller has begun shutting down.")
+
+(defvar *controller-listener* nil
+  "Listening local socket of the active controller, or NIL.")
+
+(defvar *controller-socket-file* nil
+  "Filesystem path of the active controller's Unix socket, or NIL.")
+
 (defun job-summary->json (summary)
   "Convert a JOB-SUMMARY-PLIST into a JSON object for ACP status responses."
   (json-object
@@ -1128,13 +1146,20 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
                               (json-object "outcome"
                                            (if injected "injected" "promptRequired")))))))
       ((equal method "_image/kill")
-       (let ((reason (if *worker-client*
-                         (worker-dump *worker-client* :restart nil)
-                         "The image is not running.")))
-         (when *worker-client*
-           (worker-close *worker-client*))
-         (acp-send-result server id (json-object "dumped" (null reason) "reason" (or reason "")))
-         (stop-controller)))
+       (let ((stop-p nil))
+         (bt:with-lock-held (*controller-state-lock*)
+           (unless *controller-stopping*
+             (setf *controller-stopping* t
+                   stop-p t)))
+         (let ((reason (if *worker-client*
+                           (worker-dump *worker-client* :restart nil)
+                           "The image is not running.")))
+           (when *worker-client*
+             (worker-close *worker-client*))
+           (acp-send-result server id (json-object "dumped" (null reason) "reason" (or reason "")))
+           (when stop-p
+             (release-controller-resources)
+             (stop-controller)))))
       ((equal method "session/list")
        (acp-send-result server id (acp-list-sessions-payload server params)))
       ((equal method "session/set_mode")
@@ -1347,8 +1372,7 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
 (defun run-acp-server (&key (input *standard-input*) (output *standard-output*)
                             llm-factory synchronous-p)
   "Run the ACP JSON-RPC 2.0 server loop for one client, reading lines from INPUT and writing to
-OUTPUT, until INPUT ends. The project's image stays up. A message may hold strings of any
-length, such as a large pasted image."
+OUTPUT, until INPUT ends. A message may hold strings of any length, such as a large pasted image."
   (let ((server (make-instance 'acp-server
                                :input input
                                :output output
@@ -1371,11 +1395,14 @@ length, such as a large pasted image."
                                 (let ((req-id (gethash "id" parsed)))
                                   (acp-send-error server req-id -32603 (princ-to-string condition)))))
                             (acp-send-error server nil -32600 "JSON-RPC message must be an object.")))))
+      (bt:with-lock-held ((acp-state-lock server))
+        (maphash (lambda (sid flag)
+                   (declare (ignore sid))
+                   (when (consp flag)
+                     (setf (car flag) t)))
+                 (acp-cancel-flags server)))
       (bt:with-lock-held (*acp-servers-lock*)
         (setf *acp-servers* (remove server *acp-servers*))))))
-
-(defvar *controller-lock-fd* nil
-  "File descriptor holding this process's lock on its project's controller.lock.")
 
 (defun controller-socket-path (state-dir)
   "Return the controller's Unix socket path in project STATE-DIR."
@@ -1396,6 +1423,29 @@ true, or return NIL when another process holds it."
         (posix:close fd)
         nil))))
 
+(defun release-controller-resources ()
+  "Unlink the controller socket, stop the worker image, release the controller lock, and close
+the listening socket."
+  (let ((listener nil)
+        (sock-path nil)
+        (lock-fd nil))
+    (bt:with-lock-held (*controller-state-lock*)
+      (setf listener *controller-listener*
+            *controller-listener* nil
+            sock-path *controller-socket-file*
+            *controller-socket-file* nil
+            lock-fd *controller-lock-fd*
+            *controller-lock-fd* nil))
+    (when sock-path
+      (ignore-errors (when (probe-file sock-path) (delete-file sock-path))))
+    (when *worker-client*
+      (ignore-errors (worker-close *worker-client*)))
+    (when lock-fd
+      (ignore-errors (posix:close lock-fd)))
+    (when listener
+      (ignore-errors (sb-bsd-sockets:socket-shutdown listener :direction :io))
+      (ignore-errors (sb-bsd-sockets:socket-close listener)))))
+
 (defun socket-stream (socket)
   "Return a bidirectional UTF-8 character stream over SOCKET."
   (sb-bsd-sockets:socket-make-stream socket :input t :output t :buffering :full
@@ -1403,57 +1453,90 @@ true, or return NIL when another process holds it."
                                             :external-format '(:utf-8 :replacement #\?)))
 
 (defun serve-controller-client (socket llm-factory)
-  "Serve one relayed ACP client over SOCKET until it disconnects, then close SOCKET."
+  "Serve one relayed ACP client over SOCKET until it disconnects, then close SOCKET. Shut down
+the controller and its image when the last client disconnects."
   (let ((stream (socket-stream socket)))
     (unwind-protect
          (run-acp-server :input stream :output stream :llm-factory llm-factory)
       (ignore-errors (close stream))
-      (ignore-errors (sb-bsd-sockets:socket-close socket)))))
+      (ignore-errors (sb-bsd-sockets:socket-close socket))
+      (let ((stop-p nil))
+        (bt:with-lock-held (*controller-state-lock*)
+          (when (plusp *controller-clients*)
+            (decf *controller-clients*))
+          (when (and (zerop *controller-clients*) (not *controller-stopping*))
+            (setf *controller-stopping* t
+                  stop-p t)))
+        (when stop-p
+          (release-controller-resources)
+          (stop-controller))))))
 
 (defun start-controller (cwd &key llm-factory worker)
   "Become the controller of the project at CWD: take its lock, make WORKER (by default a new
 WORKER-CLIENT) the project's image and start it, dump it whenever it is idle, and serve each
-connection to the project's controller socket as one ACP client in its own thread. Returns the
-accepting thread, or NIL when another controller holds the project."
+connection to the project's controller socket as one ACP client in its own thread until the last
+client disconnects or `_image/kill` arrives. Returns the accepting thread, or NIL when another
+controller holds the project."
   (let* ((project (fs:realpath-resolve cwd))
          (state (worker-state-directory project))
          (worker (or worker (make-instance 'worker-client :cwd project))))
     (when (take-controller-lock state)
-      (setf *worker-client* worker)
-      (unless *controller-kb*
-        (setf *controller-kb* (kb:user-kb-socket-path)))
-      (unless *controller-job-manager*
-        (let ((project-name (or (car (last (pathname-directory (uiop:ensure-directory-pathname project)))) "default")))
-          (setf *controller-job-manager*
-                (open-job-manager (format nil "~a/jobs" state)
-                                  :kb *controller-kb*
-                                  :kb-context (kb:make-client-context
-                                               :actor "controller"
-                                               :project project-name
-                                               :domain (kb:service-domain-of *controller-kb*)
-                                               :visibility :project
-                                               :provider-disclosable t
-                                               :origin "controller")
-                                  :operator-role-map *operator-role-map*))))
-      (bt:make-thread (lambda ()
-                        (handler-case (worker-start worker)
-                          (error (condition)
-                            (format *error-output* "~a~%" condition)
-                            (finish-output *error-output*))))
-                      :name "cl-ag-image-start")
-      (bt:make-thread (lambda () (dump-when-idle worker)) :name "cl-ag-idle-dump")
       (let ((path (controller-socket-path state))
             (listener (make-instance 'sb-bsd-sockets:local-socket :type :stream)))
         (when (probe-file path)
           (delete-file path))
         (sb-bsd-sockets:socket-bind listener path)
         (sb-bsd-sockets:socket-listen listener 16)
+        (bt:with-lock-held (*controller-state-lock*)
+          (setf *controller-clients* 0
+                *controller-stopping* nil
+                *controller-listener* listener
+                *controller-socket-file* path))
+        (setf *worker-client* worker)
+        (unless *controller-kb*
+          (setf *controller-kb* (kb:user-kb-socket-path)))
+        (unless *controller-job-manager*
+          (let ((project-name (or (car (last (pathname-directory (uiop:ensure-directory-pathname project)))) "default")))
+            (setf *controller-job-manager*
+                  (open-job-manager (format nil "~a/jobs" state)
+                                    :kb *controller-kb*
+                                    :kb-context (kb:make-client-context
+                                                 :actor "controller"
+                                                 :project project-name
+                                                 :domain (kb:service-domain-of *controller-kb*)
+                                                 :visibility :project
+                                                 :provider-disclosable t
+                                                 :origin "controller")
+                                    :operator-role-map *operator-role-map*))))
+        (bt:make-thread (lambda ()
+                          (handler-case
+                              (unless *controller-stopping*
+                                (worker-start worker)
+                                (when *controller-stopping*
+                                  (worker-close worker)))
+                            (error (condition)
+                              (format *error-output* "~a~%" condition)
+                              (finish-output *error-output*))))
+                        :name "cl-ag-image-start")
+        (bt:make-thread (lambda ()
+                          (dump-when-idle worker (lambda () *controller-stopping*)))
+                        :name "cl-ag-idle-dump")
         (bt:make-thread
          (lambda ()
-           (loop for socket = (sb-bsd-sockets:socket-accept listener)
-                 do (let ((socket socket))
-                      (bt:make-thread (lambda () (serve-controller-client socket llm-factory))
-                                      :name "cl-ag-acp-client"))))
+           (handler-case
+               (loop for socket = (sb-bsd-sockets:socket-accept listener)
+                     while socket
+                     do (let ((socket socket)
+                              (accepted nil))
+                          (bt:with-lock-held (*controller-state-lock*)
+                            (unless *controller-stopping*
+                              (incf *controller-clients*)
+                              (setf accepted t)))
+                          (if accepted
+                              (bt:make-thread (lambda () (serve-controller-client socket llm-factory))
+                                              :name "cl-ag-acp-client")
+                              (ignore-errors (sb-bsd-sockets:socket-close socket)))))
+             (sb-bsd-sockets:socket-error () nil)))
          :name "cl-ag-controller")))))
 
 (defun connect-controller (state-dir)
@@ -1511,20 +1594,34 @@ controller when none answers."
   (let* ((project (fs:realpath-resolve cwd))
          (state (worker-state-directory project)))
     (or (connect-controller state)
-        (progn
-          (launch-controller project state)
-          (loop repeat 600
-                do (sleep 0.1)
-                   (let ((socket (connect-controller state)))
-                     (when socket (return socket)))))
+        (let ((proc (launch-controller project state))
+              (relaunches 20))
+          (unwind-protect
+               (loop repeat 600
+                     do (sleep 0.1)
+                        (let ((socket (connect-controller state)))
+                          (when socket (return socket)))
+                        (when (and proc (not (sb-ext:process-alive-p proc)))
+                          (let ((code (sb-ext:process-exit-code proc)))
+                            (ignore-errors (sb-ext:process-close proc))
+                            (setf proc nil)
+                            (if (and (zerop code) (plusp relaunches))
+                                (progn
+                                  (decf relaunches)
+                                  (let ((socket (connect-controller state)))
+                                    (when socket (return socket)))
+                                  (setf proc (launch-controller project state)))
+                                (return nil)))))
+            (when (and proc (not (sb-ext:process-alive-p proc)))
+              (ignore-errors (sb-ext:process-close proc)))))
         (error 'cl-ag-error
                :format-control "The controller for ~a did not start; see ~a/controller.log."
                :format-arguments (list project state)))))
 
 (defun run-relay (cwd &key (input *standard-input*) (output *standard-output*))
   "Relay ACP lines between INPUT and OUTPUT and the controller of the project at CWD, first
-starting the controller when none answers. Returns when either side closes; the controller and
-its image stay up."
+starting the controller when none answers. Returns when either side closes; when the last client
+disconnects, the controller stops its image and exits."
   (let* ((socket (open-controller cwd))
          (stream (socket-stream socket)))
     (unwind-protect
