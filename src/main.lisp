@@ -50,13 +50,22 @@
                     :cwd (fs:cwd) :prompt nil :resume nil
                     :domain "default" :socket nil :store-dir nil
                     :peer-role nil :peer-host nil :repl-port nil
-                    :repl-key nil :peer-origin nil :allow-peers nil)))
+                    :repl-key nil :peer-origin nil :allow-peers nil
+                    :backup-dir nil :export-scope nil)))
     (loop while args
           for arg = (pop args)
           do (cond
                ((string= arg "--acp") (setf (getf opts :mode) :acp))
                ((string= arg "--controller") (setf (getf opts :mode) :controller))
                ((string= arg "--kb") (setf (getf opts :mode) :kb))
+               ((string= arg "--kb-backup")
+                (setf (getf opts :mode) :kb-backup
+                      (getf opts :backup-dir) (pop args)))
+               ((string= arg "--kb-export-md")
+                (setf (getf opts :mode) :kb-export-md
+                      (getf opts :export-scope) (pop args)))
+               ((string= arg "--kb-migrate-files")
+                (setf (getf opts :mode) :kb-migrate-files))
                ((string= arg "--kill") (setf (getf opts :mode) :kill))
                ((string= arg "--worker") (setf (getf opts :mode) :worker))
                ((string= arg "--self-test")
@@ -239,7 +248,7 @@ could not be opened."
       (:kb
        (let ((log-pkg (find-package :log4cl)))
          (when log-pkg
-           (let ((cfg (find-symbol "CONFIG" log-pkg)))
+           (let ((cfg (find-symbol "LOG-CONFIG" log-pkg)))
              (when (and cfg (fboundp cfg))
                (ignore-errors (funcall cfg :warn))))))
        (let* ((store (or (getf opts :store-dir) (kb:user-kb-store-dir)))
@@ -284,5 +293,35 @@ could not be opened."
                 (bt:join-thread (kb:service-server-thread kb)))
            (kb:close-service kb)))
        (sb-ext:exit :code 0))
+      (:kb-backup
+       (let* ((sock (or (getf opts :socket) (kb:user-kb-socket-path)))
+              (dir (getf opts :backup-dir))
+              (req (list :v 1 :op :backup
+                         :request (format nil "cli-backup-~d" (get-universal-time))
+                         :data (list :backup-dir dir)))
+              (rep (kb:socket-call sock req)))
+         (write-sexp rep *standard-output*)
+         (terpri)
+         (finish-output)
+         (sb-ext:exit :code (if (getf rep :error) 1 0))))
+      (:kb-export-md
+       (let* ((sock (or (getf opts :socket) (kb:user-kb-socket-path)))
+              (scope (or (getf opts :export-scope) "global"))
+              (ctx (kb:make-client-context :actor "cli" :project "default" :domain (getf opts :domain)
+                                           :allowed-projects '(:all) :visibility :domain
+                                           :provider-disclosable t :for-provider t :origin "cli")))
+         (write-string (export-knowledge-markdown sock ctx scope))
+         (finish-output)
+         (sb-ext:exit :code 0)))
+      (:kb-migrate-files
+       (let* ((sock (or (getf opts :socket) (kb:user-kb-socket-path)))
+              (ctx (kb:make-client-context :actor "cli-migrate" :project "default" :domain (getf opts :domain)
+                                           :allowed-projects '(:all) :visibility :domain
+                                           :provider-disclosable t :origin "cli-migrate"))
+              (res (migrate-all-knowledge-files sock ctx)))
+         (write-sexp res *standard-output*)
+         (terpri)
+         (finish-output)
+         (sb-ext:exit :code (if (getf res :errors) 1 0))))
       ((:oneshot :repl)
        (sb-ext:exit :code (if (run-cli-client opts) 0 1))))))

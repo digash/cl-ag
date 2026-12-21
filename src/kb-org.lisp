@@ -449,7 +449,15 @@ integrity constraint violations, active disputes, and retracted claims."
          (dangling nil)
          (retracted 0)
          (active 0)
-         (disputes (if (typep kb 'kb:service) (hash-table-count (kb:service-disputes kb)) 0)))
+         (disputes (if (typep kb 'kb:service)
+                       (hash-table-count (kb:service-disputes kb))
+                       (let ((st (ignore-errors
+                                   (kb:client-request
+                                    kb
+                                    (list :v 1 :op :status
+                                          :request (format nil "wiki-lint-st-~d" (get-universal-time)))
+                                    ctx))))
+                         (or (getf (getf st :data) :disputes-count) 0)))))
     ;; First collect all imported org/<page> names
     (dolist (c claims)
       (if (not (getf c :current))
@@ -492,17 +500,20 @@ integrity constraint violations, active disputes, and retracted claims."
           :dangling-links (nreverse dangling)
           :disputes disputes)))
 
-(defun kb-wiki-capture (kb ctx &key title note (source "emacs-capture") (todo nil))
-  "Route an Emacs or user knowledge capture into the KB inbox (:project \"org-inbox\").
+(defun kb-wiki-capture (kb ctx &key title note (source "emacs-capture") (todo nil) (project nil))
+  "Route an Emacs or user knowledge capture into the KB (using PROJECT, CTX's project, or \"org-inbox\").
 Never writes to ~/org and never converts a TODO into execution authority."
-  (let ((inbox-ctx (kb:make-client-context
-                    :actor (or (getf ctx :actor) "user")
-                    :project "org-inbox"
-                    :domain (or (getf ctx :domain) "default")
-                    :allowed-projects (adjoin "org-inbox" (getf ctx :allowed-projects) :test #'string=)
-                    :visibility (or (getf ctx :visibility) :domain)
-                    :provider-disclosable (not (null (getf ctx :provider-disclosable)))
-                    :origin "emacs-capture")))
+  (let* ((eff-project (or (and (stringp project) (plusp (length project)) project)
+                          (and (stringp (getf ctx :project)) (plusp (length (getf ctx :project))) (getf ctx :project))
+                          "org-inbox"))
+         (inbox-ctx (kb:make-client-context
+                     :actor (or (getf ctx :actor) "user")
+                     :project eff-project
+                     :domain (or (getf ctx :domain) "default")
+                     :allowed-projects (adjoin eff-project (getf ctx :allowed-projects) :test #'string=)
+                     :visibility (or (getf ctx :visibility) :domain)
+                     :provider-disclosable (not (null (getf ctx :provider-disclosable)))
+                     :origin "emacs-capture")))
     (kb-wiki-ingest kb inbox-ctx
                     :title title
                     :body note

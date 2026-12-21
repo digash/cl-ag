@@ -192,10 +192,44 @@
                (cl-ag::remove-isolated-worktree repo (getf r2 :cwd)))))
       (ignore-errors (uiop:delete-directory-tree (uiop:ensure-directory-pathname root) :validate t)))))
 
+(defun test-isolated-per-job-run-budgets-and-expired-default-refresh ()
+  "Regression test for pf self-test bug: jobs without explicit :run-id must not share or
+permanently expire run-default budgets; explicit expired run-default budgets refresh cleanly."
+  (let* ((root (format nil "/tmp/cl-ag-agents-budget-~d-~d" (sb-posix:getpid) (random 1000000 (make-random-state t))))
+         (work (format nil "~a/work" root))
+         (state (format nil "~a/state" root)))
+    (unwind-protect
+         (progn
+           (ensure-directories-exist (format nil "~a/.keep" work))
+           (ensure-directories-exist (format nil "~a/.keep" state))
+           (let* ((mgr (cl-ag::open-job-manager state))
+                  (ok-llm (make-instance 'cl-ag:mock-llm :model "mock-ok"
+                                         :handler (lambda (msgs &key &allow-other-keys)
+                                                    (declare (ignore msgs))
+                                                    (cl-ag:make-llm-response :text "ok"))))
+                  (h1 (cl-ag::start-agent-job mgr :objective "First tight job" :cwd work
+                                              :llm ok-llm :max-calls 1 :seconds 1))
+                  (r1 (cl-ag::wait-for-job mgr (getf h1 :job-id))))
+             (assert (eq (getf r1 :status) :completed))
+             (sleep 1.1)
+             (let* ((h2 (cl-ag::start-agent-job mgr :objective "Second independent job" :cwd work
+                                                :llm ok-llm :max-calls 4 :seconds 30))
+                    (r2 (cl-ag::wait-for-job mgr (getf h2 :job-id))))
+               (assert (eq (getf r2 :status) :completed))
+               (assert (not (string= (getf r1 :run-id) (getf r2 :run-id)))))
+             (setf (gethash "run-default" (cl-ag::jm-run-budgets mgr))
+                   (cl-ag::make-shared-run-budget :id "run-default" :max-calls 1 :seconds -5))
+             (let* ((h3 (cl-ag::start-agent-job mgr :objective "Refreshed default run" :cwd work
+                                                :run-id "run-default" :llm ok-llm :max-calls 4 :seconds 30))
+                    (r3 (cl-ag::wait-for-job mgr (getf h3 :job-id))))
+               (assert (eq (getf r3 :status) :completed)))))
+      (ignore-errors (uiop:delete-directory-tree (uiop:ensure-directory-pathname root) :validate t)))))
+
 (defun run-agents-tests ()
   (test-read-only-investigators-and-tool-scope)
   (test-cancellation-without-sibling-impact-and-safe-restart)
   (test-writer-worktree-isolation)
+  (test-isolated-per-job-run-budgets-and-expired-default-refresh)
   (format t "PASS: all Ticket F isolated agent-job checks.~%")
   t)
 

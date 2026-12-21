@@ -321,12 +321,69 @@ dispute detection, reopen durability, and ZERO state.sexp files on disk."
       (ignore-errors (uiop:delete-directory-tree (uiop:ensure-directory-pathname hub-dir) :validate t))
       (ignore-errors (uiop:delete-directory-tree (uiop:ensure-directory-pathname dev-dir) :validate t)))))
 
+(defun test-retract-prunes-disputes-and-hub-validation-and-concurrent-restore ()
+  "Regression tests for pf self-test bugs:
+1. Retracting conflicting earl:outcome claims prunes stale disputes in memory and after reopen.
+2. open-service validates :replication-port/:replication-key/:peer-host upfront and close-service stops peer replication cleanly.
+3. backup + restore succeeds while another KB service is still open in the same image (no store-id collision)."
+  (let* ((root (format nil "/tmp/cl-ag-kb-reg-~d-~d" (sb-posix:getpid) (random 1000000 (make-random-state t))))
+         (dir1 (format nil "~a/kb1" root))
+         (bak  (format nil "~a/bak" root))
+         (dir2 (format nil "~a/kb2-restored" root))
+         (dir3 (format nil "~a/kb3-hub" root))
+         (ctx (kb:make-client-context :actor "tester" :project "p1" :domain "default" :provider-disclosable t)))
+    (unwind-protect
+         (progn
+           (assert (handler-case
+                       (progn (kb:open-service dir3 :peer-role :hub :origin-name "hub-bad") nil)
+                     (cl-ag:contract-error () t)))
+           (assert (handler-case
+                       (progn (kb:open-service dir3 :peer-role :hub :origin-name "hub-bad" :replication-port 17777) nil)
+                     (cl-ag:contract-error () t)))
+           (assert (handler-case
+                       (progn (kb:open-service dir3 :peer-role :device :origin-name "dev-bad"
+                                               :replication-port 17777 :replication-key "k") nil)
+                     (cl-ag:contract-error () t)))
+           (let* ((port (pick-free-tcp-port))
+                  (hub (kb:open-service dir3 :peer-role :hub :origin-name "hub-ok"
+                                        :replication-port port :replication-key "secret")))
+             (kb:close-service hub))
+           (let ((kb1 (kb:open-service dir1 :domain "default")))
+             (unwind-protect
+                  (let* ((r1 (kb:observe kb1 ctx :request "d1" :subject "urn:test:item"
+                                         :predicate "earl:outcome" :object "earl:passed"
+                                         :source "t" :revision "r1" :environment "e1"))
+                         (r2 (kb:observe kb1 ctx :request "d2" :subject "urn:test:item"
+                                         :predicate "earl:outcome" :object "earl:failed"
+                                         :source "t" :revision "r1" :environment "e1"))
+                         (c1 (getf (getf r1 :data) :claim))
+                         (c2 (getf (getf r2 :data) :claim)))
+                    (assert (= 1 (getf (getf (kb:status kb1 ctx :request "st-disp") :data) :disputes-count)))
+                    (kb:backup kb1 bak)
+                    (let ((kb2 (kb:restore bak dir2 :domain "default")))
+                      (unwind-protect
+                           (let ((st2 (getf (kb:status kb2 ctx :request "st2") :data)))
+                             (assert (= 2 (getf st2 :claims-count)))
+                             (assert (= 1 (getf st2 :disputes-count))))
+                        (kb:close-service kb2)))
+                    (kb:retract kb1 ctx :request "ret-c2" :claim c2 :reason "resolved")
+                    (assert (= 0 (getf (getf (kb:status kb1 ctx :request "st-after-1") :data) :disputes-count)))
+                    (kb:retract kb1 ctx :request "ret-c1" :claim c1 :reason "cleanup")
+                    (assert (= 0 (getf (getf (kb:status kb1 ctx :request "st-after-2") :data) :disputes-count))))
+               (kb:close-service kb1)))
+           (let ((kb1-re (kb:open-service dir1 :domain "default")))
+             (unwind-protect
+                  (assert (= 0 (getf (getf (kb:status kb1-re ctx :request "st-reopen") :data) :disputes-count)))
+               (kb:close-service kb1-re))))
+      (ignore-errors (uiop:delete-directory-tree (uiop:ensure-directory-pathname root) :validate t)))))
+
 (defun run-kb-tests ()
   (test-sexp-wire-safety-and-cross-lisp-interop)
   (test-two-projects-visibility-and-provider-disclosure)
   (test-dedup-conflict-cursor-restart-and-backup)
   (test-sexp-socket-claims-reports-and-offline-queue)
   (test-vg-peer-replication-and-zero-state-sexp)
+  (test-retract-prunes-disputes-and-hub-validation-and-concurrent-restore)
   (format t "PASS: all Ticket E S-expression KB service & VivaceGraph peer-replication checks.~%")
   t)
 

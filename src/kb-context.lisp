@@ -41,8 +41,11 @@
 (defun build-context-packet-from-socket (socket-path ctx &key (max-tokens *default-context-token-target*)
                                                               (blind-reviewer nil)
                                                               (first-submission-done-p nil)
-                                                              (subject-filter nil))
-  "Build a bounded 512-token selective context packet over a remote KB Unix socket."
+                                                              (subject-filter nil)
+                                                              (since-seq nil)
+                                                              (scopes nil))
+  "Build a bounded 512-token selective context packet over a remote KB Unix socket.
+When SINCE-SEQ is an integer, only claims with :SEQ > SINCE-SEQ are included."
   (let* ((char-budget (* (max 32 max-tokens) 4))
          (withhold-peer-conclusions (and blind-reviewer (not first-submission-done-p)))
          (lu (kb:client-request socket-path
@@ -63,6 +66,8 @@
     (let* ((seq (or (getf (getf st :data) :seq) 0))
            (claims (getf (getf lu :data) :claims))
            (attempts (getf (getf st :data) :attempts))
+           (knowledge-index (when (and scopes (null since-seq))
+                              (kb-render-index-entries socket-path ctx scopes)))
            (facts nil)
            (failed nil)
            (wip nil)
@@ -72,6 +77,8 @@
            (used-chars 0))
       (dolist (c claims)
         (when (and (getf c :current)
+                   (not (knowledge-predicate-p (getf c :predicate)))
+                   (or (null since-seq) (> (or (getf c :seq) 0) since-seq))
                    (or (null subject-filter) (search subject-filter (or (getf c :subject) "")))
                    (not (and withhold-peer-conclusions (eq (getf c :standing) :inferred))))
           (let* ((obj (let ((o (getf c :object)))
@@ -82,12 +89,13 @@
             (if (equal obj "earl:failed")
                 (push (cons (getf c :id) line) failed)
                 (push (cons (getf c :id) line) facts)))))
-      (dolist (att attempts)
-        (when (eq (getf att :status) :active)
-          (push (cons (getf att :attempt)
-                      (format nil "[WIP ~a] work=~a owner=~a check=~a"
-                              (getf att :attempt) (getf att :work-id) (getf att :owner) (or (getf att :check) "")))
-                wip)))
+      (unless since-seq
+        (dolist (att attempts)
+          (when (eq (getf att :status) :active)
+            (push (cons (getf att :attempt)
+                        (format nil "[WIP ~a] work=~a owner=~a check=~a"
+                                (getf att :attempt) (getf att :work-id) (getf att :owner) (or (getf att :check) "")))
+                  wip))))
       (flet ((emit-line (line)
                (let ((len (1+ (length line))))
                  (when (<= (+ used-chars len) char-budget)
@@ -96,6 +104,7 @@
                    t))))
         (dolist (section (list (cons "Failed approaches:" (nreverse failed))
                                (cons "Work in progress:" (nreverse wip))
+                               (cons "Knowledge index:" knowledge-index)
                                (cons "Facts:" (nreverse facts))))
           (when (cdr section)
             (emit-line (car section))
@@ -113,18 +122,25 @@
                                          (blind-reviewer nil)
                                          (first-submission-done-p nil)
                                          (stale-p nil)
-                                         (subject-filter nil))
+                                         (subject-filter nil)
+                                         (since-seq nil)
+                                         (scopes nil))
   "Build a bounded, deduplicated selective context packet from KB under security context CTX.
-Works over both an in-process KB:SERVICE and a Unix socket path string."
+Works over both an in-process KB:SERVICE and a Unix socket path string.
+When SINCE-SEQ is an integer, only claims/attempts newer than SINCE-SEQ are included."
   (when (stringp kb)
     (return-from build-context-packet
       (build-context-packet-from-socket kb ctx
                                         :max-tokens max-tokens
                                         :blind-reviewer blind-reviewer
                                         :first-submission-done-p first-submission-done-p
-                                        :subject-filter subject-filter)))
+                                        :subject-filter subject-filter
+                                        :since-seq since-seq
+                                        :scopes scopes)))
   (let* ((char-budget (* (max 32 max-tokens) 4))
          (withhold-peer-conclusions (and blind-reviewer (not first-submission-done-p)))
+         (knowledge-index (when (and scopes (null since-seq))
+                            (kb-render-index-entries kb ctx scopes)))
          (facts nil)
          (disputed nil)
          (failed nil)
@@ -135,12 +151,13 @@ Works over both an in-process KB:SERVICE and a Unix socket path string."
          (seq 0))
     (bt:with-lock-held ((kb:service-lock kb))
       (setf seq (kb:service-seq kb))
-      ;; Collect visible claims
       (dolist (cid (kb:service-claim-order kb))
         (let ((c (gethash cid (kb:service-claims kb))))
           (when (and c
                      (not (getf c :retracted-p))
+                     (not (knowledge-predicate-p (getf c :predicate)))
                      (kb:item-visible-p c ctx)
+                     (or (null since-seq) (> (or (getf c :seq) 0) since-seq))
                      (or (null subject-filter)
                          (search subject-filter (getf c :subject))))
             ;; Blind reviewer withholds peer inferred conclusions until first submission!
@@ -160,7 +177,8 @@ Works over both an in-process KB:SERVICE and a Unix socket path string."
       ;; Collect visible attempts: work in progress + failed approaches
       (maphash (lambda (aid att)
                  (declare (ignore aid))
-                 (when (kb:item-visible-p att ctx)
+                 (when (and (kb:item-visible-p att ctx)
+                            (or (null since-seq) (> (or (getf att :seq) 0) since-seq)))
                    (case (getf att :status)
                      (:active
                       (push (cons (getf att :id)
@@ -202,6 +220,7 @@ Works over both an in-process KB:SERVICE and a Unix socket path string."
         (dolist (section (list (cons "Disputed:" (nreverse disputed))
                                (cons "Failed approaches:" (nreverse failed))
                                (cons "Work in progress:" (nreverse wip))
+                               (cons "Knowledge index:" knowledge-index)
                                (cons "Facts:" (nreverse facts))))
           (when (cdr section)
             (emit-line (car section))
@@ -244,7 +263,8 @@ context packet only when relevant visible changes occurred (or resync packet on 
       ((plusp (length events))
        (let ((pkt (build-context-packet kb ctx :max-tokens max-tokens
                                         :blind-reviewer blind-reviewer
-                                        :first-submission-done-p first-submission-done-p)))
+                                        :first-submission-done-p first-submission-done-p
+                                        :since-seq since-seq)))
          (append pkt (list :changed-p t :event-count (length events)))))
       (t
        (list :changed-p nil :seq (or (getf (getf ch :data) :latest-seq) since-seq))))))
@@ -269,7 +289,8 @@ inactive, offline, or has no provider-disclosable facts for CWD.
 Strictly enforces :FOR-PROVIDER T so local-only org-wiki notes are never auto-injected."
   (when kb
     (let* ((ctx (session-kb-provider-context kb cwd))
-           (pkt (ignore-errors (build-context-packet kb ctx :max-tokens max-tokens)))
+           (scopes (list (cwd-project-scope cwd) "global"))
+           (pkt (ignore-errors (build-context-packet kb ctx :max-tokens max-tokens :scopes scopes)))
            (text (and pkt (string-trim '(#\Space #\Tab #\Newline #\Return) (or (getf pkt :text) ""))))
            (seq (or (and pkt (getf pkt :seq)) 0)))
       (if (and text (plusp (length text)) (not (getf pkt :stale-p)))

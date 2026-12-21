@@ -184,7 +184,8 @@ Should never be traversed or read!
                          :source "v3" :revision "r2" :environment "env1" :at "2026-12-16T10:05:00Z")
              (let ((delta (cl-ag:context-delta-since kb ctx-prov seq-before)))
                (assert (getf delta :changed-p))
-               (assert (search "urn:res:new" (getf delta :text))))))
+               (assert (search "urn:res:new" (getf delta :text)))
+               (assert (null (search "urn:res:1" (getf delta :text)))))))
       (cl-ag::close-kb-service kb)
       (ignore-errors (uiop:delete-directory-tree (uiop:ensure-directory-pathname root) :validate t)))))
 
@@ -219,6 +220,13 @@ Should never be traversed or read!
              (assert (zerop (hash-table-count (kb:service-attempts kb))))
              (assert (null (getf lint :duplicate-triples)))
              (assert (getf lint :ok-p)))
+           (let* ((pctx (kb:make-client-context :actor "dev" :project "proj-alpha" :domain "wiki"
+                                                :allowed-projects '("proj-alpha")
+                                                :visibility :project :provider-disclosable nil))
+                  (cap-p (cl-ag:kb-wiki-capture kb pctx :title "Alpha capture item" :note "local note"))
+                  (q-p (cl-ag:kb-wiki-query kb pctx :query "Alpha capture item")))
+             (assert (stringp (getf cap-p :claim-id)))
+             (assert (>= (getf q-p :count) 1)))
            ;; Secret-bearing ingest is rejected!
            (assert (handler-case
                        (progn (cl-ag:kb-wiki-ingest kb ctx :title "Creds" :body "password=supersecret" :source "mail") nil)
@@ -253,7 +261,7 @@ and mid-session <kb_delta> delivery over kb.sock."
                   (turn 0)
                   (seen-sys nil)
                   (turn1-had-delta nil)
-                  (turn2-had-delta nil)
+                  (turn2-delta-text nil)
                   (mock (make-instance
                          'cl-ag:mock-llm
                          :model "mock-econ"
@@ -278,8 +286,8 @@ and mid-session <kb_delta> delivery over kb.sock."
                                                            :id "tc2" :name "ls"
                                                            :arguments-json "{}" :arguments (cl-ag:json-object)))))
                                       (t
-                                       (setf turn2-had-delta
-                                             (some (lambda (m) (search "<kb_delta" (or (getf m :content) ""))) msgs))
+                                       (let ((dm (find-if (lambda (m) (search "<kb_delta" (or (getf m :content) ""))) msgs)))
+                                         (setf turn2-delta-text (and dm (getf dm :content))))
                                        (cl-ag:make-llm-response :text "done")))))))
              (let ((ans (cl-ag:invoke "check project" :cwd proj :llm mock
                                       :tools (cl-ag:make-local-file-tool-specs '("ls")))))
@@ -288,7 +296,9 @@ and mid-session <kb_delta> delivery over kb.sock."
                (assert (search "code:imports" seen-sys))
                (assert (null (search "LOCAL_WIKI_ONLY_SECRET_NOTE" seen-sys)))
                (assert (not turn1-had-delta))
-               (assert turn2-had-delta))))
+               (assert (stringp turn2-delta-text))
+               (assert (search "urn:cl-ag:demo:build" turn2-delta-text))
+               (assert (null (search "code:imports" turn2-delta-text))))))
       (kb:close-service kb)
       (ignore-errors (uiop:delete-directory-tree (uiop:ensure-directory-pathname root) :validate t)))))
 

@@ -345,6 +345,17 @@ and short package-local nicknames for all preloaded Guix Common Lisp libraries."
            #:kb-wiki-query
            #:kb-wiki-lint
            #:kb-wiki-capture
+           #:kb-knowledge-put
+           #:kb-knowledge-entries
+           #:kb-knowledge-search
+           #:kb-knowledge-all-scopes
+           #:kb-render-always-instructions
+           #:kb-render-index-entries
+           #:export-knowledge-markdown
+           #:import-memory-file-into-kb
+           #:import-markdown-doc-into-kb
+           #:retract-legacy-instruction-stubs
+           #:migrate-all-knowledge-files
            #:build-context-packet
            #:context-delta-since
            #:session-kb-context-snippet

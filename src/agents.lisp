@@ -395,7 +395,7 @@ so unknown side effects are NEVER blindly redispatched."
               do (sleep 0.01))))
     (get-job-status manager job-id)))
 
-(defun start-agent-job (manager &key objective cwd work-id parent-id (run-id "run-default")
+(defun start-agent-job (manager &key objective cwd work-id parent-id (run-id nil)
                                      (role "investigator") (mode :read-only)
                                      inputs facts checks allowed-tools
                                      llm run-budget max-calls max-usd seconds
@@ -425,6 +425,8 @@ Git worktree and state directory). Refuses empty/NIL tool scopes."
                                     (or (jm-model-catalog manager) (load-model-specs)))))
          (job-seq (bt:with-lock-held ((jm-lock manager)) (incf (jm-seq manager))))
          (job-id (format nil "job-~d-~d" (get-universal-time) job-seq))
+         (run-id (or (and (stringp run-id) (plusp (length run-id)) run-id)
+                     (format nil "run-~a" job-id)))
          (wid (or work-id job-id))
          (attempt-id (format nil "att-~a" job-id))
          (attempt-ver 1)
@@ -470,21 +472,30 @@ Git worktree and state directory). Refuses empty/NIL tool scopes."
                                                       (getf (getf reply :error) :message))))
         (setf attempt-id (or (getf (getf reply :data) :attempt) attempt-id)
               attempt-ver (or (getf (getf reply :data) :version) 1))))
-    ;; Create shared run budget if not supplied
     (let* ((shared-run (or run-budget
                            (bt:with-lock-held ((jm-lock manager))
-                             (or (gethash run-id (jm-run-budgets manager))
-                                 (setf (gethash run-id (jm-run-budgets manager))
-                                       (make-shared-run-budget
-                                        :id run-id
-                                        :max-calls (if (string= run-id "run-default")
-                                                       (max (or max-calls 16) 256)
-                                                       (or max-calls 16))
-                                        :max-usd max-usd
-                                        :seconds (if (string= run-id "run-default")
-                                                     (max (or seconds 300) 7200)
-                                                     (or seconds 300))
-                                        :strict-cost-p strict-cost-p))))))
+                             (let* ((existing (gethash run-id (jm-run-budgets manager)))
+                                    (stale-default
+                                      (and existing
+                                           (string= run-id "run-default")
+                                           (or (and (run-budget-deadline existing)
+                                                    (<= (run-budget-deadline existing) (budget-now)))
+                                               (and (run-budget-max-calls existing)
+                                                    (>= (run-budget-calls-used existing)
+                                                        (run-budget-max-calls existing)))))))
+                               (if (and existing (not stale-default))
+                                   existing
+                                   (setf (gethash run-id (jm-run-budgets manager))
+                                         (make-shared-run-budget
+                                          :id run-id
+                                          :max-calls (if (string= run-id "run-default")
+                                                         (max (or max-calls 16) 256)
+                                                         (or max-calls 16))
+                                          :max-usd max-usd
+                                          :seconds (if (string= run-id "run-default")
+                                                       (max (or seconds 300) 7200)
+                                                       (or seconds 300))
+                                          :strict-cost-p strict-cost-p)))))))
            (cancel-flag (list nil))
            (att-budget (make-attempt-budget-for-run shared-run
                                                     :id attempt-id

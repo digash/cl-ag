@@ -398,7 +398,60 @@ Enforces connection-derived provenance and provider-disclosure visibility."
                                   :data (list :claim (gethash "claim" args)
                                               :expand (not (null (gethash "expand" args)))))
                             ctx)))
-                 (list :ok (null (getf res :error)) :text (sexp->string res)))))))
+                 (list :ok (null (getf res :error)) :text (sexp->string res)))))
+   (make-tool-spec
+    :name "kb_knowledge_get"
+    :kind "search"
+    :description "Retrieve structured knowledge entries (instructions, policies, memories, skills) from the KB by subject IRI, scope, kind, or keyword query."
+    :parameters (schema-object
+                 (list "subject" (schema-prop "string" "Exact knowledge subject IRI (e.g. urn:cl-ag:knowledge:global:data-handling).")
+                       "scope" (schema-prop "string" "Scope/project filter (e.g. global, guix-config, cl-ag).")
+                       "kind" (schema-prop "string" "Kind filter (policy, instruction, feedback, project, reference, user, skill).")
+                       "priority" (schema-prop "string" "Priority filter (always or index).")
+                       "query" (schema-prop "string" "Case-insensitive substring search across title, description, and body.")
+                       "includeBody" (schema-prop "boolean" "Include full Markdown body (default true).")
+                       "limit" (schema-prop "integer" "Max entries (default 20)." "minimum" 1 "maximum" 100)))
+    :handler (lambda (args)
+               (let* ((ctx (tool-kb-context :for-provider t))
+                      (inc-body (if (nth-value 1 (gethash "includeBody" args))
+                                    (not (null (gethash "includeBody" args)))
+                                    t))
+                      (res (kb-knowledge-search *controller-kb* ctx
+                                                :scope (gethash "scope" args)
+                                                :subject (gethash "subject" args)
+                                                :kind (gethash "kind" args)
+                                                :priority (gethash "priority" args)
+                                                :query (gethash "query" args)
+                                                :include-body inc-body
+                                                :limit (or (gethash "limit" args) 20))))
+                 (wrap-tool-text "cl-ag-kb" (sexp->string res) :ok t))))
+   (make-tool-spec
+    :name "kb_knowledge_put"
+    :kind "edit"
+    :description "Store or update a structured knowledge entry (policy, instruction, memory, reference, or skill) in the shared KB instead of editing AGENTS.md or memory files."
+    :parameters (schema-object
+                 (list "scope" (schema-prop "string" "Scope/project slug (e.g. global, cl-ag, guix-config).")
+                       "slug" (schema-prop "string" "Short stable slug identifier within scope.")
+                       "kind" (schema-prop "string" "One of: policy, instruction, feedback, project, reference, user, skill.")
+                       "priority" (schema-prop "string" "always (inject into Turn-0 system prompt) or index (compact summary in <kb_context>).")
+                       "title" (schema-prop "string" "Concise entry title.")
+                       "description" (schema-prop "string" "Optional one-line summary for index rendering.")
+                       "body" (schema-prop "string" "Full Markdown content of the knowledge entry.")
+                       "source" (schema-prop "string" "Optional provenance source label."))
+                 '("scope" "slug" "kind" "title" "body"))
+    :handler (lambda (args)
+               (let* ((ctx (tool-kb-context :for-provider t))
+                      (res (kb-knowledge-put *controller-kb* ctx
+                                             :scope (gethash "scope" args)
+                                             :slug (gethash "slug" args)
+                                             :kind (gethash "kind" args)
+                                             :priority (or (gethash "priority" args) "index")
+                                             :title (gethash "title" args)
+                                             :description (gethash "description" args)
+                                             :body (gethash "body" args)
+                                             :source (or (gethash "source" args) "agent-session")
+                                             :revision (iso-timestamp))))
+                 (list :ok t :text (sexp->string res)))))))
 
 (defun default-tools ()
   "Return the active TOOL-SPEC list: *TOOL-SCOPE* when set, else the nine standard tools

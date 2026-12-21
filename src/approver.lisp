@@ -54,16 +54,34 @@ TEXT is truncated to MAX-CHARS; blank text is ignored."
     (reverse (subseq list 0 (min limit (length list))))))
 
 (defun read-user-instructions (&optional (max-chars 10000))
-  "Read bounded ~/.config/cl-ag/AGENTS.md for the approver, or return NIL.
-A project's AGENTS.md is never read here, so repository text cannot widen what the approver allows."
-  (let ((path (uiop:subpathname (user-homedir-pathname) ".config/cl-ag/AGENTS.md")))
-    (when (probe-file path)
-      (handler-case
-          (let ((text (uiop:read-file-string path)))
-            (if (> (length text) max-chars)
-                (format nil "~a~%[AGENTS.md truncated]" (subseq text 0 max-chars))
-                text))
-        (error () nil)))))
+  "Read bounded global policy and instruction entries from KB (scope=\"global\" only),
+falling back to ~/.config/cl-ag/AGENTS.md when KB is offline or empty.
+Project-scoped instructions are never read here, so repository text cannot widen what the approver allows."
+  (let* ((kb-sym (find-symbol "*CONTROLLER-KB*" :cl-ag))
+         (kb (and kb-sym (boundp kb-sym) (symbol-value kb-sym)))
+         (kb-text
+           (when (and kb (fboundp 'kb-render-always-instructions))
+             (ignore-errors
+               (let ((ctx (kb:make-client-context :actor "approver"
+                                                  :project "global"
+                                                  :domain (kb:service-domain-of kb)
+                                                  :allowed-projects '("global" "default")
+                                                  :visibility :domain
+                                                  :provider-disclosable t
+                                                  :for-provider t
+                                                  :origin "approver")))
+                 (kb-render-always-instructions kb ctx "global"
+                                                :kinds '("policy" "instruction")
+                                                :max-chars max-chars))))))
+    (or kb-text
+        (let ((path (uiop:subpathname (user-homedir-pathname) ".config/cl-ag/AGENTS.md")))
+          (when (probe-file path)
+            (handler-case
+                (let ((text (uiop:read-file-string path)))
+                  (if (> (length text) max-chars)
+                      (format nil "~a~%[AGENTS.md truncated]" (subseq text 0 max-chars))
+                      text))
+              (error () nil)))))))
 
 (defclass base-approver () ()
   (:documentation "Abstract base class for site approvers."))

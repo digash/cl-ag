@@ -13,10 +13,15 @@
 
 (defun ensure-vg-schema ()
   "Register VivaceGraph claim, rule, and metadata record schemas for :CL-AG-KB.
-Creates no live store handles."
+Creates no live store handles and quiets VivaceGraph's 1Hz buffer-pool INFO log spam."
   (when (and (not *vg-schema-ready*)
              (find-package :graph-db)
              (find-package :graph-db.spacetime))
+    (let ((log-pkg (find-package :log4cl)))
+      (when log-pkg
+        (let ((cfg (find-symbol "LOG-CONFIG" log-pkg)))
+          (when (and cfg (fboundp cfg))
+            (ignore-errors (funcall cfg :warn))))))
     (let ((meta (symbol-value (find-symbol "*SCHEMA-NODE-METADATA*" :graph-db))))
       (when (hash-table-p meta)
         (unless (gethash :cl-ag-kb meta)
@@ -51,6 +56,58 @@ Creates no live store handles."
 (defun default-host-origin-name ()
   (or (ignore-errors (machine-instance)) "local"))
 
+(defun vg-open-graphs ()
+  "Return a list of currently open VivaceGraph graph handles in this SBCL image."
+  (when (find-package :graph-db)
+    (let ((graphs-sym (find-symbol "*GRAPHS*" :graph-db))
+          (open-fn (find-symbol "GRAPH-OPEN-P" :graph-db))
+          (out nil))
+      (when (and graphs-sym (boundp graphs-sym) (hash-table-p (symbol-value graphs-sym)))
+        (maphash (lambda (k g)
+                   (declare (ignore k))
+                   (when (and g (or (null open-fn) (not (fboundp open-fn)) (ignore-errors (funcall open-fn g))))
+                     (push g out)))
+                 (symbol-value graphs-sym)))
+      out)))
+
+(defun vg-graph-name-in-use-p (name db-dir)
+  "Return T when VivaceGraph NAME is currently held by an open graph at a different location than DB-DIR."
+  (let* ((loc-fn (find-symbol "LOCATION" :graph-db))
+         (name-fn (find-symbol "GRAPH-NAME" :graph-db))
+         (target (namestring (uiop:ensure-directory-pathname db-dir))))
+    (some (lambda (g)
+            (and name-fn (fboundp name-fn)
+                 (equal (funcall name-fn g) name)
+                 (not (and loc-fn (fboundp loc-fn)
+                           (equal (namestring (uiop:ensure-directory-pathname (funcall loc-fn g)))
+                                  target)))))
+          (vg-open-graphs))))
+
+(defun vg-choose-graph-name (db-dir)
+  "Choose :CL-AG-KB when free, or a deterministic per-directory keyword name when another KB store
+is already open in the same SBCL image (avoiding VivaceGraph store-id collision)."
+  (if (vg-graph-name-in-use-p :cl-ag-kb db-dir)
+      (intern (format nil "CL-AG-KB-~a"
+                      (string-upcase (subseq (cl-ag::sha256-hex (namestring (uiop:ensure-directory-pathname db-dir))) 0 12)))
+              :keyword)
+      :cl-ag-kb))
+
+(defun vg-adopt-kb-schema (vg)
+  "Ensure every node type registered under :CL-AG-KB is instantiated in VG's schema
+(needed when VG uses a secondary graph name to coexist concurrently with another open KB store)."
+  (when (and vg (find-package :graph-db))
+    (let ((meta-sym (find-symbol "*SCHEMA-NODE-METADATA*" :graph-db))
+          (ensure-fn (find-symbol "%ENSURE-TYPE-IN-STORE" :graph-db))
+          (name-fn (find-symbol "NODE-TYPE-NAME" :graph-db))
+          (parent-fn (find-symbol "NODE-TYPE-PARENT-TYPE" :graph-db)))
+      (when (and meta-sym (boundp meta-sym) (hash-table-p (symbol-value meta-sym))
+                 ensure-fn (fboundp ensure-fn)
+                 name-fn (fboundp name-fn)
+                 parent-fn (fboundp parent-fn))
+        (dolist (m (gethash :cl-ag-kb (symbol-value meta-sym)))
+          (ignore-errors
+            (funcall ensure-fn (funcall name-fn m) (funcall parent-fn m) vg)))))))
+
 (defun vg-open-store (store-dir &key peer-role origin-id peer-host
                                      replication-port replication-key)
   "Open or create a VivaceGraph on-disk store under STORE-DIR/vg-db/."
@@ -61,6 +118,7 @@ Creates no live store handles."
            (db-dir (format nil "~a/vg-db/" (string-right-trim "/" store-dir)))
            (sys-sym (find-symbol "*SYSTEM-DIRECTORY*" :graph-db))
            (reg-sym (find-symbol "*TYPE-REGISTRY*" :graph-db))
+           (sreg-sym (find-symbol "*STORE-REGISTRY*" :graph-db))
            (make-fn (find-symbol "MAKE-GRAPH" :graph-db))
            (open-fn (find-symbol "OPEN-GRAPH" :graph-db))
            (merge-fn (find-symbol "MAKE-MERGE-POLICY" :graph-db))
@@ -83,22 +141,30 @@ Creates no live store handles."
                                                                :lww))))))))
       (ensure-directories-exist (format nil "~a.keep" sys-dir))
       (ensure-directories-exist (format nil "~a.keep" db-dir))
-      (let* ((open-stores-sym (find-symbol "*OPEN-STORES*" :graph-db))
-             (has-open-stores (and open-stores-sym (boundp open-stores-sym)
-                                   (hash-table-p (symbol-value open-stores-sym))
-                                   (plusp (hash-table-count (symbol-value open-stores-sym))))))
-        (unless has-open-stores
+      (let* ((open-graphs (vg-open-graphs))
+             (graph-name (vg-choose-graph-name db-dir)))
+        (unless open-graphs
           (setf (symbol-value sys-sym) sys-dir
-                (symbol-value reg-sym) nil))
-        (if (probe-file schema-file)
-            (apply open-fn :cl-ag-kb db-dir :buffer-pool-size 500 peer-args)
-            (apply make-fn :cl-ag-kb db-dir :buffer-pool-size 500 peer-args))))))
+                (symbol-value reg-sym) nil)
+          (when (and sreg-sym (boundp sreg-sym))
+            (setf (symbol-value sreg-sym) nil)))
+        (let ((vg (if (probe-file schema-file)
+                      (apply open-fn graph-name db-dir :buffer-pool-size 500 peer-args)
+                      (apply make-fn graph-name db-dir :buffer-pool-size 500 peer-args))))
+          (unless (eq graph-name :cl-ag-kb)
+            (vg-adopt-kb-schema vg))
+          vg)))))
 
 (defun vg-close-store (graph)
-  "Cleanly close VivaceGraph handle GRAPH if non-NIL."
+  "Cleanly close VivaceGraph handle GRAPH if non-NIL, clearing image-level registries once no stores remain open."
   (when (and graph (find-package :graph-db))
     (let ((close-fn (find-symbol "CLOSE-GRAPH" :graph-db)))
-      (ignore-errors (funcall close-fn graph)))))
+      (ignore-errors (funcall close-fn graph)))
+    (when (null (vg-open-graphs))
+      (let ((sreg-sym (find-symbol "*STORE-REGISTRY*" :graph-db))
+            (treg-sym (find-symbol "*TYPE-REGISTRY*" :graph-db)))
+        (when (and sreg-sym (boundp sreg-sym)) (setf (symbol-value sreg-sym) nil))
+        (when (and treg-sym (boundp treg-sym)) (setf (symbol-value treg-sym) nil))))))
 
 (defun iri->vg-relation (iri)
   "Reversibly encode exact-case IRI string into a VivaceGraph 5.1.0 canonical-relation-p key ([a-z0-9-]+)."
@@ -189,10 +255,12 @@ Creates no live store handles."
   (closed-p nil :type boolean))
 
 (defun vg-highest-tx-id (vg)
-  "Return the highest committed VivaceGraph transaction ID on VG, or 0."
+  "Return a monotonic VivaceGraph watermark combining committed local tx-id and device pull-cursor."
   (if (and vg (find-package :graph-db))
-      (let ((fn (find-symbol "LOAD-HIGHEST-TRANSACTION-ID" :graph-db)))
-        (or (and fn (fboundp fn) (ignore-errors (funcall fn vg))) 0))
+      (let ((tx-fn (find-symbol "LOAD-HIGHEST-TRANSACTION-ID" :graph-db))
+            (pull-fn (find-symbol "LOAD-PEER-PULL-CURSOR" :graph-db)))
+        (+ (or (and tx-fn (fboundp tx-fn) (ignore-errors (funcall tx-fn vg))) 0)
+           (or (and pull-fn (fboundp pull-fn) (ignore-errors (funcall pull-fn vg))) 0)))
       0))
 
 (defun maybe-refresh-from-vg-unlocked (kb)
@@ -205,7 +273,7 @@ Creates no live store handles."
       t)))
 
 (defun maybe-refresh-from-vg (kb)
-  (when (eq (service-peer-role kb) :hub)
+  (when (member (service-peer-role kb) '(:hub :device))
     (bt:with-lock-held ((service-lock kb))
       (maybe-refresh-from-vg-unlocked kb))))
 
@@ -324,10 +392,28 @@ Creates no live store handles."
       (setf (service-vg-seen-tx-id kb) (vg-highest-tx-id vg))))
   t)
 
+(defun prune-stale-disputes-unlocked (kb)
+  "Remove any dispute witness in KB whose participating claims are missing or retracted.
+Returns the number of pruned disputes."
+  (let ((stale nil))
+    (maphash (lambda (did w)
+               (let ((cids (getf w :claims)))
+                 (when (or (null cids)
+                           (some (lambda (cid)
+                                   (let ((c (gethash cid (service-claims kb))))
+                                     (or (null c) (getf c :retracted-p))))
+                                 cids))
+                   (push did stale))))
+             (service-disputes kb))
+    (dolist (did stale)
+      (remhash did (service-disputes kb)))
+    (length stale)))
+
 (defun reconcile-disputes-unlocked (kb)
-  "Scan active claims and ensure any incompatible earl:outcome pair has a dispute witness.
-Returns count of newly added dispute witnesses."
-  (let ((active nil)
+  "Prune stale disputes for retracted claims and ensure any incompatible active earl:outcome pair
+has a dispute witness. Returns total count of added + pruned disputes."
+  (let ((removed (prune-stale-disputes-unlocked kb))
+        (active nil)
         (added 0))
     (maphash (lambda (id claim)
                (declare (ignore id))
@@ -347,7 +433,7 @@ Returns count of newly added dispute witnesses."
                          (and (getf a :provider-disclosable) (getf b :provider-disclosable)))
                    (setf (gethash (getf w :id) (service-disputes kb)) w)
                    (incf added)))))
-    added))
+    (+ added removed)))
 
 (defun load-state-unlocked (kb)
   "Rebuild ALL in-memory KB indexes directly from VivaceGraph KB-RECORD vertices."
@@ -472,7 +558,9 @@ Returns count of newly added dispute witnesses."
   t)
 
 (defun sync-with-hub (kb &key full-resync (attempts 10))
-  "Bidirectionally push & pull VivaceGraph vertices with the configured hub, then refresh caches."
+  "Bidirectionally push & pull VivaceGraph vertices with the configured hub, then refresh caches.
+Always refreshes in-memory caches via UNWIND-PROTECT so any pulled vertices become visible even if
+the subsequent push phase fails."
   (let ((vg (bt:with-lock-held ((service-lock kb))
               (unless (eq (service-peer-role kb) :device)
                 (cl-ag::contract-fail :invalid "sync-with-hub requires a :device KB service."))
@@ -480,9 +568,16 @@ Returns count of newly added dispute witnesses."
         (sync-fn (find-symbol "PEER-SYNC" :graph-db)))
     (unless (and vg sync-fn (fboundp sync-fn))
       (cl-ag::contract-fail :unavailable "VivaceGraph peer-sync is unavailable."))
-    (let ((res (funcall sync-fn vg :attempts attempts :full-resync full-resync)))
-      (let ((refreshed (refresh-from-vg kb)))
-        (append (list :synced t :peer-result (princ-to-string res)) refreshed)))))
+    (let ((res nil)
+          (completed-p nil))
+      (unwind-protect
+           (progn
+             (setf res (funcall sync-fn vg :attempts attempts :full-resync full-resync)
+                   completed-p t)
+             (let ((refreshed (refresh-from-vg kb)))
+               (append (list :synced t :peer-result (princ-to-string res)) refreshed)))
+        (unless completed-p
+          (ignore-errors (refresh-from-vg kb)))))))
 
 (defun open-service (store-dir &key (domain "default") (max-history 10000) (use-vg t)
                                     peer-role origin-id origin-name peer-host
@@ -492,6 +587,16 @@ All claims, events, dedup records, proposals, disputes, attempts, budgets, and p
 are stored natively as VivaceGraph vertices (no state.sexp). Optional PEER-ROLE
 (:HUB or :DEVICE) enables VivaceGraph 5.1.0 native TCP peer-streaming replication."
   (declare (ignore use-vg))
+  (when peer-role
+    (unless (member peer-role '(:hub :device))
+      (cl-ag::contract-fail :invalid "peer-role must be :hub or :device, got ~s." peer-role))
+    (unless (and (integerp replication-port) (<= 0 replication-port 65535))
+      (cl-ag::contract-fail :invalid "open-service with :peer-role ~s requires integer :replication-port (0..65535)." peer-role))
+    (unless (and (stringp replication-key) (plusp (length replication-key)))
+      (cl-ag::contract-fail :invalid "open-service with :peer-role ~s requires non-empty :replication-key." peer-role))
+    (when (and (eq peer-role :device)
+               (not (and (stringp peer-host) (plusp (length peer-host)))))
+      (cl-ag::contract-fail :invalid "open-service with :peer-role :device requires non-empty :peer-host.")))
   (let* ((dir (string-right-trim "/" (namestring store-dir)))
          (oid (or origin-id (make-peer-origin-id (or origin-name (default-host-origin-name)))))
          (kb (make-service :domain domain
@@ -521,7 +626,7 @@ are stored natively as VivaceGraph vertices (no state.sexp). Optional PEER-ROLE
     kb))
 
 (defun close-service (kb)
-  "Cleanly shut down KB's socket listener (if running), persist state, and close VivaceGraph."
+  "Cleanly shut down KB's socket listener and peer replication (if running), persist state, and close VivaceGraph."
   (when kb
     (setf (service-running-p kb) nil)
     (when (service-listener kb)
@@ -529,6 +634,7 @@ are stored natively as VivaceGraph vertices (no state.sexp). Optional PEER-ROLE
       (setf (service-listener kb) nil))
     (when (and (service-socket-path kb) (probe-file (service-socket-path kb)))
       (ignore-errors (delete-file (service-socket-path kb))))
+    (ignore-errors (stop-peer-replication kb))
     (bt:with-lock-held ((service-lock kb))
       (unless (service-closed-p kb)
         (ignore-errors (persist-state-unlocked kb))
@@ -865,11 +971,58 @@ Enforces domain, project/visibility scope, AND provider-disclosure boundary."
         (setf (getf c :retracted-p) t
               (getf c :retracted-at) (cl-ag::iso-timestamp)
               (getf c :retract-reason) reason)
+        (prune-stale-disputes-unlocked kb)
         (let* ((ev (append-event-unlocked kb :retract ctx (list :claim claim :reason reason)))
                (reply (ok-reply req-id (getf ev :seq) (list :claim claim :retracted t))))
           (store-dedup-unlocked kb ctx req-id digest reply)
           (persist-state-unlocked kb)
           reply)))))
+
+(defun validate-backup-dir (dir)
+  "Ensure DIR is a safe absolute path without parent traversal under HOME, XDG_STATE_HOME, or /tmp."
+  (unless (and (stringp dir) (plusp (length dir)) (char= (char dir 0) #\/))
+    (cl-ag::contract-fail :invalid "backup-dir must be an absolute path."))
+  (when (search "/.." dir)
+    (cl-ag::contract-fail :invalid "backup-dir must not contain parent traversal."))
+  (let* ((trimmed (string-right-trim "/" dir))
+         (home (string-right-trim "/" (or (posix:getenv "HOME") "")))
+         (state (string-right-trim "/" (or (posix:getenv "XDG_STATE_HOME") "")))
+         (allowed (remove-if (lambda (p) (zerop (length p)))
+                             (list home state "/tmp"))))
+    (unless (some (lambda (prefix)
+                    (or (string= trimmed prefix)
+                        (uiop:string-prefix-p (concatenate 'string prefix "/") trimmed)))
+                  allowed)
+      (cl-ag::contract-fail :invalid "backup-dir must reside under HOME, XDG_STATE_HOME, or /tmp."))
+    trimmed))
+
+(defun file-sha256-hex (path)
+  "Return the lowercase SHA-256 hex digest and byte length of file at PATH."
+  (let ((digest (crypto:make-digest :sha256))
+        (buf (make-array 16384 :element-type '(unsigned-byte 8)))
+        (total 0))
+    (with-open-file (in path :direction :input :element-type '(unsigned-byte 8))
+      (loop for n = (read-sequence buf in)
+            while (plusp n)
+            do (crypto:update-digest digest buf :end n)
+               (incf total n)))
+    (values (string-downcase (crypto:byte-array-to-hex-string (crypto:produce-digest digest)))
+            total)))
+
+(defun backup-snapshot-op (kb request-id backup-dir)
+  "Create a consistent VivaceGraph snapshot in BACKUP-DIR and return an S-expression reply with digest and size."
+  (let* ((dest (validate-backup-dir backup-dir))
+         (snap (vg-backup-path dest)))
+    (backup kb dest)
+    (multiple-value-bind (sha bytes) (file-sha256-hex snap)
+      (bt:with-lock-held ((service-lock kb))
+        (ok-reply request-id (service-seq kb)
+                  (list :backup-dir dest
+                        :snapshot snap
+                        :bytes bytes
+                        :sha256 sha
+                        :seq (service-seq kb)
+                        :claims-count (hash-table-count (service-claims kb))))))))
 
 (defun lookup (kb ctx &key request subject predicate object project revision environment
                            include-retracted for-provider (limit 50))
@@ -884,7 +1037,7 @@ FOR-PROVIDER can only narrow visibility (never widen it)."
                  (if (position #\: predicate) (cl-ag:expand-term predicate) predicate)))
          (obj (when (and (stringp object) (plusp (length object)))
                 (if (position #\: object) (cl-ag:expand-term object) object)))
-         (cap (min (max 1 (if (integerp limit) limit 50)) 200)))
+         (cap (min (max 1 (if (integerp limit) limit 50)) 500)))
     (bt:with-lock-held ((service-lock kb))
       (let ((matches nil)
             (truncated nil))
@@ -1323,6 +1476,8 @@ Returns a pure S-expression reply plist."
             (:sync
              (let ((res (sync-with-hub kb :full-resync (not (null (getf data :full-resync))))))
                (ok-reply req-id (service-seq kb) res)))
+            (:backup
+             (backup-snapshot-op kb req-id (getf data :backup-dir)))
             (otherwise
              (error-reply req-id :unsupported (format nil "Unknown KB operation ~s." op))))))
     (cl-ag:contract-error (c)

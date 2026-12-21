@@ -142,7 +142,8 @@ Signals CONTRACT-ERROR with :LIMIT or :INVALID on violation."
   '(("code"     . "urn:cl-ag:source:code:")
     ("org"      . "urn:cl-ag:source:org:")
     ("git"      . "urn:cl-ag:source:git:")
-    ("fixture"  . "urn:cl-ag:source:fixture:"))
+    ("fixture"  . "urn:cl-ag:source:fixture:")
+    ("kb"       . "urn:cl-ag:kb:"))
   "Source-specific non-standard namespace prefixes kept distinct from standard ontologies.")
 
 (defparameter *curie-local-scanner*
@@ -214,9 +215,13 @@ Never interns symbols."
     (list :kind :entity :iri expanded :raw id :repo repo-id :project project)))
 
 (defun make-typed-literal (value &optional (datatype "xsd:string"))
-  "Construct a structured literal value plist distinct from an entity reference."
+  "Construct a structured literal value plist distinct from an entity reference.
+Inert text/markdown literals allow prose containing code snippets while still rejecting reader-eval syntax."
   (when (stringp value)
-    (reject-executable-string value "literal value"))
+    (if (string= datatype "text/markdown")
+        (when (search "#." value)
+          (contract-fail :invalid "Executable syntax rejected in literal value."))
+        (reject-executable-string value "literal value")))
   (list :kind :literal :value value :datatype datatype))
 
 (defun entity-ref-p (obj)

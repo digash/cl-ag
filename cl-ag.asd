@@ -85,6 +85,7 @@
                (:file "kb-rules")
                (:file "kb-code")
                (:file "kb-org")
+               (:file "kb-knowledge")
                (:file "kb-context")
                (:file "agents")
                (:file "acp")
