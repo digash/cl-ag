@@ -241,19 +241,25 @@ Never included in child read-only investigator tool scopes (preventing recursive
                        "checks" (json-object "type" "array" "items" (schema-prop "string" "Check name.")
                                              "description" "Required verification check names.")
                        "maxCalls" (schema-prop "integer" "Optional call cap." "minimum" 1 "maximum" 32)
-                       "seconds" (schema-prop "integer" "Optional time cap in seconds." "minimum" 5 "maximum" 3600))
+                       "seconds" (schema-prop "integer" "Optional time cap in seconds." "minimum" 5 "maximum" 3600)
+                       "runId" (schema-prop "string" "Optional shared run ID; omit for an isolated per-job run budget."))
                  '("objective"))
     :handler (lambda (args)
                (if (null *controller-job-manager*)
                    (list :ok nil :text "Job manager not active.")
                    (let* ((inputs-v (gethash "inputs" args))
                           (checks-v (gethash "checks" args))
+                          (run-id (or (gethash "runId" args)
+                                      (format nil "run-agent-~d-~d"
+                                              (get-universal-time)
+                                              (random 1000000))))
                           (handle (funcall 'start-agent-job
                                            *controller-job-manager*
                                            :objective (gethash "objective" args)
                                            :cwd (or *session-cwd* (fs:cwd))
                                            :work-id (gethash "workId" args)
                                            :parent-id *session-id*
+                                           :run-id run-id
                                            :role (or (gethash "role" args) "investigator")
                                            :mode :read-only
                                            :inputs (when (vectorp inputs-v) (coerce inputs-v 'list))

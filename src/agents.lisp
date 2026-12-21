@@ -475,11 +475,16 @@ Git worktree and state directory). Refuses empty/NIL tool scopes."
                            (bt:with-lock-held ((jm-lock manager))
                              (or (gethash run-id (jm-run-budgets manager))
                                  (setf (gethash run-id (jm-run-budgets manager))
-                                       (make-shared-run-budget :id run-id
-                                                               :max-calls (or max-calls 16)
-                                                               :max-usd max-usd
-                                                               :seconds (or seconds 300)
-                                                               :strict-cost-p strict-cost-p))))))
+                                       (make-shared-run-budget
+                                        :id run-id
+                                        :max-calls (if (string= run-id "run-default")
+                                                       (max (or max-calls 16) 256)
+                                                       (or max-calls 16))
+                                        :max-usd max-usd
+                                        :seconds (if (string= run-id "run-default")
+                                                     (max (or seconds 300) 7200)
+                                                     (or seconds 300))
+                                        :strict-cost-p strict-cost-p))))))
            (cancel-flag (list nil))
            (att-budget (make-attempt-budget-for-run shared-run
                                                     :id attempt-id

@@ -237,6 +237,11 @@ could not be opened."
            (bt:join-thread thread)))
        (sb-ext:exit :code 0))
       (:kb
+       (let ((log-pkg (find-package :log4cl)))
+         (when log-pkg
+           (let ((cfg (find-symbol "CONFIG" log-pkg)))
+             (when (and cfg (fboundp cfg))
+               (ignore-errors (funcall cfg :warn))))))
        (let* ((store (or (getf opts :store-dir) (kb:user-kb-store-dir)))
               (sock-path (or (getf opts :socket) (kb:user-kb-socket-path)))
               (env-role (sb-ext:posix-getenv "CL_AG_KB_PEER_ROLE"))
