@@ -181,11 +181,33 @@ Creates no live store handles."
   (run-budgets (make-hash-table :test #'equal))
   (plans (make-hash-table :test #'equal))
   (vg-records (make-hash-table :test #'equal)) ; (kind . key) -> (vertex-id . payload-sexp)
+  (vg-seen-tx-id 0 :type integer)
   (socket-path nil)
   (listener nil)
   (server-thread nil)
   (running-p nil :type boolean)
   (closed-p nil :type boolean))
+
+(defun vg-highest-tx-id (vg)
+  "Return the highest committed VivaceGraph transaction ID on VG, or 0."
+  (if (and vg (find-package :graph-db))
+      (let ((fn (find-symbol "LOAD-HIGHEST-TRANSACTION-ID" :graph-db)))
+        (or (and fn (fboundp fn) (ignore-errors (funcall fn vg))) 0))
+      0))
+
+(defun maybe-refresh-from-vg-unlocked (kb)
+  "If a background replication thread committed new VivaceGraph transactions, reload in-memory caches."
+  (let* ((vg (service-vg-graph kb))
+         (cur (vg-highest-tx-id vg)))
+    (when (and vg (> cur (service-vg-seen-tx-id kb)))
+      (load-state-unlocked kb)
+      (setf (service-vg-seen-tx-id kb) (vg-highest-tx-id vg))
+      t)))
+
+(defun maybe-refresh-from-vg (kb)
+  (when (eq (service-peer-role kb) :hub)
+    (bt:with-lock-held ((service-lock kb))
+      (maybe-refresh-from-vg-unlocked kb))))
 
 (defun default-socket-path (store-dir)
   (format nil "~a/kb.sock" (string-right-trim "/" store-dir)))
@@ -298,7 +320,8 @@ Creates no live store handles."
                  (destructuring-bind (ck vid) item
                    (let ((v (funcall lookup-fn vid :graph vg)))
                      (when v (funcall delete-fn v :graph vg)))
-                   (remhash ck tracked))))))))))
+                   (remhash ck tracked))))))))
+      (setf (service-vg-seen-tx-id kb) (vg-highest-tx-id vg))))
   t)
 
 (defun reconcile-disputes-unlocked (kb)
@@ -401,7 +424,8 @@ Returns count of newly added dispute witnesses."
                                         (> (car a) (car b))
                                         (string> (cdr a) (cdr b)))))))
         (when (plusp (reconcile-disputes-unlocked kb))
-          (persist-state-unlocked kb)))))
+          (persist-state-unlocked kb))
+        (setf (service-vg-seen-tx-id kb) (vg-highest-tx-id vg)))))
   t)
 
 (defun refresh-from-vg (kb)
@@ -1220,6 +1244,7 @@ Returns a pure S-expression reply plist."
       (let ((req (if (stringp req-or-sexp)
                      (cl-ag:parse-bounded-sexp req-or-sexp)
                      req-or-sexp)))
+        (maybe-refresh-from-vg kb)
         (unless (and (listp req) (cl-ag::keyword-plist-p req))
           (return-from handle-request (error-reply "" :invalid "Request must be a keyword plist S-expression.")))
         (let ((op (getf req :op))
