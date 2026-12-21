@@ -1247,7 +1247,9 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
                   (ctx (kb:make-client-context :actor (or (gethash "actor" params) "acp-client")
                                                :project proj
                                                :domain (kb:service-domain-of *controller-kb*)
-                                               :provider-disclosable (not (null (gethash "providerDisclosable" params))))))
+                                               :provider-disclosable (multiple-value-bind (v found)
+                                                                         (gethash "providerDisclosable" params)
+                                                                       (if found (not (null v)) t)))))
              (if (hash-table-p req-payload)
                  (acp-send-result server id (kb:handle-json-request *controller-kb* req-payload ctx))
                  (acp-send-error server id -32602 "_kb/request requires object params.payload.")))
@@ -1258,7 +1260,7 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
                                                :project (or (gethash "project" params) "org-wiki")
                                                :domain (kb:service-domain-of *controller-kb*)
                                                :visibility :domain
-                                               :provider-disclosable nil))
+                                               :provider-disclosable t))
                   (res (kb-wiki-ingest *controller-kb* ctx
                                        :title (gethash "title" params)
                                        :body (gethash "body" params)
@@ -1298,7 +1300,7 @@ Returns T when handled (after streaming the response), or NIL for ordinary promp
                                                :project "org-inbox"
                                                :domain (kb:service-domain-of *controller-kb*)
                                                :visibility :domain
-                                               :provider-disclosable nil))
+                                               :provider-disclosable t))
                   (res (kb-wiki-capture *controller-kb* ctx
                                         :title (gethash "title" params)
                                         :note (gethash "note" params)

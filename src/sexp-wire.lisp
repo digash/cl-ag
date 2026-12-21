@@ -20,7 +20,8 @@
   (let ((ht (make-hash-table :test #'equal)))
     (dolist (kw '(:v :op :request :revision :data :error :code :message :status :reason
                   ;; Operations
-                  :observe :retract :lookup :explain :changes :propose :claim :report
+                  :observe :retract :lookup :explain :changes :propose :claim :report :sync
+                  :synced :peer-role :peers :conflicts :full-resync
                   ;; Observation / claim fields
                   :attempt :subject :predicate :object :source :environment :at :recorded-at
                   :valid-at :claim-key :claims :claim :id :standing :current :retracted

@@ -48,7 +48,9 @@
   (let ((opts (list :mode :repl :model *default-model*
                     :effort *default-reasoning-effort*
                     :cwd (fs:cwd) :prompt nil :resume nil
-                    :domain "default" :socket nil :store-dir nil)))
+                    :domain "default" :socket nil :store-dir nil
+                    :peer-role nil :peer-host nil :repl-port nil
+                    :repl-key nil :peer-origin nil :allow-peers nil)))
     (loop while args
           for arg = (pop args)
           do (cond
@@ -70,6 +72,27 @@
                ((string= arg "--domain") (setf (getf opts :domain) (pop args)))
                ((string= arg "--socket") (setf (getf opts :socket) (pop args)))
                ((string= arg "--store-dir") (setf (getf opts :store-dir) (pop args)))
+               ((string= arg "--peer-role")
+                (let ((r (string-downcase (or (pop args) ""))))
+                  (setf (getf opts :peer-role)
+                        (cond ((string= r "hub") :hub)
+                              ((string= r "device") :device)
+                              (t nil)))))
+               ((string= arg "--peer-host") (setf (getf opts :peer-host) (pop args)))
+               ((string= arg "--repl-port")
+                (let ((p (pop args)))
+                  (setf (getf opts :repl-port) (and p (parse-integer p :junk-allowed t)))))
+               ((string= arg "--repl-key") (setf (getf opts :repl-key) (pop args)))
+               ((string= arg "--repl-key-file")
+                (let ((p (pop args)))
+                  (when (and p (probe-file p))
+                    (setf (getf opts :repl-key)
+                          (string-trim '(#\Space #\Tab #\Newline #\Return)
+                                       (uiop:read-file-string p))))))
+               ((string= arg "--peer-origin") (setf (getf opts :peer-origin) (pop args)))
+               ((string= arg "--allow-peer")
+                (let ((peer (pop args)))
+                  (when peer (push peer (getf opts :allow-peers)))))
                ((or (string= arg "-h") (string= arg "--help"))
                 (setf (getf opts :mode) :help))))
     opts))
@@ -216,10 +239,40 @@ could not be opened."
       (:kb
        (let* ((store (or (getf opts :store-dir) (kb:user-kb-store-dir)))
               (sock-path (or (getf opts :socket) (kb:user-kb-socket-path)))
-              (kb (kb:open-service store :domain (getf opts :domain)))
+              (env-role (sb-ext:posix-getenv "CL_AG_KB_PEER_ROLE"))
+              (peer-role (or (getf opts :peer-role)
+                             (cond ((and env-role (string-equal env-role "hub")) :hub)
+                                   ((and env-role (string-equal env-role "device")) :device)
+                                   (t nil))))
+              (peer-host (or (getf opts :peer-host) (sb-ext:posix-getenv "CL_AG_KB_PEER_HOST")))
+              (env-port (sb-ext:posix-getenv "CL_AG_KB_REPL_PORT"))
+              (repl-port (or (getf opts :repl-port)
+                             (and env-port (parse-integer env-port :junk-allowed t))
+                             (when peer-role 7777)))
+              (default-key-file (format nil "~akb-repl.key"
+                                        (namestring (uiop:pathname-directory-pathname sock-path))))
+              (repl-key (or (getf opts :repl-key)
+                            (sb-ext:posix-getenv "CL_AG_KB_REPL_KEY")
+                            (when (probe-file default-key-file)
+                              (string-trim '(#\Space #\Tab #\Newline #\Return)
+                                           (uiop:read-file-string default-key-file)))))
+              (peer-origin (or (getf opts :peer-origin) (sb-ext:posix-getenv "CL_AG_KB_PEER_ORIGIN")))
+              (env-peers (sb-ext:posix-getenv "CL_AG_KB_ALLOW_PEERS"))
+              (peers (or (nreverse (getf opts :allow-peers))
+                         (when (and env-peers (plusp (length env-peers)))
+                           (remove-if (lambda (s) (zerop (length s)))
+                                      (uiop:split-string env-peers :separator '(#\,))))))
+              (kb (kb:open-service store
+                                   :domain (getf opts :domain)
+                                   :peer-role peer-role
+                                   :origin-name peer-origin
+                                   :peer-host peer-host
+                                   :replication-port repl-port
+                                   :replication-key repl-key
+                                   :peers peers))
               (sock (kb:start-socket-server kb :socket-path sock-path)))
-         (format t "cl-ag KB service (S-expression socket) listening on ~a (domain=~a, store=~a)~%"
-                 sock (kb:service-domain kb) store)
+         (format t "cl-ag KB service (VivaceGraph + S-expr socket) listening on ~a (domain=~a, store=~a~@[, peer=~(~a~)~]~@[:~d~])~%"
+                 sock (kb:service-domain kb) store peer-role (when peer-role repl-port))
          (finish-output)
          (unwind-protect
               (when (kb:service-server-thread kb)

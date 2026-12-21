@@ -61,6 +61,7 @@
                #:slynk/trace-dialog
                #:slynk/stickers
                #:slynk/indentation
+               #:graph-db/replication
                #:graph-db/rules)
   :pathname "src"
   :components ((:file "package")

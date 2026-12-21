@@ -116,6 +116,13 @@ traversal, parallel regex search, Linux /proc introspection, and protected-path 
            #:service-domain-of
            #:user-kb-store-dir
            #:user-kb-socket-path
+           #:make-peer-origin-id
+           #:register-peer
+           #:start-peer-replication
+           #:stop-peer-replication
+           #:sync-with-hub
+           #:refresh-from-vg
+           #:migrate-legacy-state-sexp
            #:queue-stale-p
            #:queue-pending)
   (:documentation "Durable Knowledge Base service speaking pure S-expressions internally and over its private Unix socket, with a thin JSON adapter only at external boundaries."))

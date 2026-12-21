@@ -206,12 +206,128 @@
       (kb:close-service kb)
       (ignore-errors (uiop:delete-directory-tree (uiop:ensure-directory-pathname dir) :validate t)))))
 
+(defun pick-free-tcp-port ()
+  (let ((sock (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
+    (unwind-protect
+         (progn
+           (setf (sb-bsd-sockets:sockopt-reuse-address sock) t)
+           (sb-bsd-sockets:socket-bind sock #(127 0 0 1) 0)
+           (nth-value 1 (sb-bsd-sockets:socket-name sock)))
+      (ignore-errors (sb-bsd-sockets:socket-close sock)))))
+
+(defun test-vg-peer-replication-and-zero-state-sexp ()
+  "Live two-process TCP VivaceGraph wire-v2 peer replication test (:hub <-> :device).
+Verifies bidirectional merge of claims, events, dedup, attempts, proposals, cross-host
+dispute detection, reopen durability, and ZERO state.sexp files on disk."
+  (let* ((port (pick-free-tcp-port))
+         (hub-dir (format nil "/tmp/cl-ag-kb-hub-~d-~d" (sb-posix:getpid) (random 1000000 (make-random-state t))))
+         (dev-dir (format nil "/tmp/cl-ag-kb-dev-~d-~d" (sb-posix:getpid) (random 1000000 (make-random-state t))))
+         (hub (kb:open-service hub-dir
+                               :domain "default"
+                               :peer-role :hub
+                               :origin-name "pg-hub"
+                               :replication-port port
+                               :replication-key "kb-repl-secret"
+                               :peers '("pf-dev"))))
+    (unwind-protect
+         (let ((ctx-hub (kb:make-client-context :actor "pg-agent" :project "p1" :domain "default")))
+           ;; Verify ZERO state.sexp exists on disk — 100% VivaceGraph storage!
+           (assert (null (probe-file (format nil "~a/state.sexp" hub-dir))))
+           ;; Hub writes claim (passing), proposal, and attempt
+           (let ((h-obs (kb:observe hub ctx-hub :request "h-obs1"
+                                    :subject "t-sync"
+                                    :predicate "earl:outcome" :object "earl:passed"
+                                    :source "pg" :revision "rev-1" :environment "aarch64"
+                                    :at "2026-12-20T00:00:00Z"))
+                 (h-prop (kb:propose hub ctx-hub :request "h-prop1"
+                                     :kind "plan" :payload '(:title "Hub Plan")))
+                 (h-clm (kb:claim hub ctx-hub :request "h-clm1" :work-id "hub-work-1")))
+             (assert (null (getf h-obs :error)))
+             (assert (null (getf h-prop :error)))
+             (assert (null (getf h-clm :error))))
+           ;; Run :device peer in a SEPARATE SBCL process (exact production host-to-host model!)
+           (let* ((dev-script
+                    (format nil "(progn
+  (let* ((dev (cl-ag-kb:open-service ~s
+                                     :domain \"default\"
+                                     :peer-role :device
+                                     :origin-name \"pf-dev\"
+                                     :peer-host \"127.0.0.1\"
+                                     :replication-port ~d
+                                     :replication-key \"kb-repl-secret\"))
+         (ctx (cl-ag-kb:make-client-context :actor \"pf-agent\" :project \"p1\" :domain \"default\")))
+    (unwind-protect
+         (progn
+           (assert (null (probe-file (format nil \"~~a/state.sexp\" ~s))))
+           (assert (null (getf (cl-ag-kb:observe dev ctx :request \"d-obs1\"
+                                                 :subject \"t-sync\"
+                                                 :predicate \"earl:outcome\" :object \"earl:failed\"
+                                                 :source \"pf\" :revision \"rev-1\" :environment \"aarch64\"
+                                                 :at \"2026-12-20T00:01:00Z\") :error)))
+           (assert (null (getf (cl-ag-kb:observe dev ctx :request \"d-obs2\"
+                                                 :subject \"pf-only\"
+                                                 :predicate \"rdfs:comment\" :object \"from-x86\"
+                                                 :source \"pf\" :revision \"rev-1\" :environment \"x86_64\"
+                                                 :at \"2026-12-20T00:02:00Z\") :error)))
+           (assert (null (getf (cl-ag-kb:claim dev ctx :request \"d-clm1\" :work-id \"dev-work-1\") :error)))
+           ;; Live bidirectional TCP peer-sync!
+           (let ((sync-res (cl-ag-kb:sync-with-hub dev)))
+             (assert (getf sync-res :synced)))
+           ;; Verify device now holds ALL 3 claims, BOTH attempts, hub proposal, AND dispute witness!
+           (let ((st (getf (cl-ag-kb:status dev ctx :request \"st-dev\") :data)))
+             (assert (= 3 (getf st :claims-count)))
+             (assert (>= (getf st :disputes-count) 1))
+             (assert (= 2 (hash-table-count (cl-ag-kb::service-attempts dev))))
+             (assert (= 1 (hash-table-count (cl-ag-kb::service-proposals dev))))))
+      (cl-ag-kb:close-service dev)))
+  ;; Reopen device purely from VivaceGraph on disk and verify durability
+  (let ((reopened (cl-ag-kb:open-service ~s :domain \"default\"))
+        (ctx (cl-ag-kb:make-client-context :actor \"pf-agent\" :project \"p1\" :domain \"default\")))
+    (unwind-protect
+         (let ((st (getf (cl-ag-kb:status reopened ctx :request \"st-reopen\") :data)))
+           (assert (= 3 (getf st :claims-count)))
+           (assert (>= (getf st :disputes-count) 1))
+           (assert (= 2 (hash-table-count (cl-ag-kb::service-attempts reopened))))
+           (assert (null (probe-file (format nil \"~~a/state.sexp\" ~s)))))
+      (cl-ag-kb:close-service reopened)))
+  (format t \"DEVICE-SYNC-OK~~%%\")
+  (sb-ext:exit :code 0))"
+                            dev-dir port dev-dir dev-dir dev-dir))
+                  (sbcl-bin (or (sb-ext:posix-getenv "SBCL_BIN")
+                                (namestring sb-ext:*runtime-pathname*))))
+             (multiple-value-bind (out err code)
+                 (uiop:run-program (list sbcl-bin "--noinform" "--no-sysinit" "--no-userinit"
+                                         "--non-interactive"
+                                         "--eval" "(require :asdf)"
+                                         "--eval" "(push (uiop:getcwd) asdf:*central-registry*)"
+                                         "--eval" "(asdf:load-system :cl-ag)"
+                                         "--eval" dev-script)
+                                   :output :string :error-output :string :ignore-error-status t)
+               (unless (and (zerop code) (search "DEVICE-SYNC-OK" out))
+                 (error "Device peer sync failed (code=~d):~%OUT:~a~%ERR:~a" code out err))))
+           ;; Refresh hub caches from its VivaceGraph store — verify hub received ALL device writes!
+           (kb:refresh-from-vg hub)
+           (let* ((st (getf (kb:status hub ctx-hub :request "st-hub-after") :data))
+                  (lk (getf (kb:lookup hub ctx-hub :request "lk-hub-after"
+                                       :subject (getf (cl-ag:make-entity-ref "pf-only" :project "p1") :iri))
+                            :data)))
+             (assert (= 3 (getf st :claims-count)))
+             (assert (>= (getf st :disputes-count) 1))
+             (assert (= 1 (length (getf lk :claims))))
+             (assert (= 2 (hash-table-count (kb::service-attempts hub))))
+             (assert (= 1 (hash-table-count (kb::service-proposals hub))))
+             (assert (null (probe-file (format nil "~a/state.sexp" hub-dir))))))
+      (kb:close-service hub)
+      (ignore-errors (uiop:delete-directory-tree (uiop:ensure-directory-pathname hub-dir) :validate t))
+      (ignore-errors (uiop:delete-directory-tree (uiop:ensure-directory-pathname dev-dir) :validate t)))))
+
 (defun run-kb-tests ()
   (test-sexp-wire-safety-and-cross-lisp-interop)
   (test-two-projects-visibility-and-provider-disclosure)
   (test-dedup-conflict-cursor-restart-and-backup)
   (test-sexp-socket-claims-reports-and-offline-queue)
-  (format t "PASS: all Ticket E S-expression KB service & cross-Lisp wire checks.~%")
+  (test-vg-peer-replication-and-zero-state-sexp)
+  (format t "PASS: all Ticket E S-expression KB service & VivaceGraph peer-replication checks.~%")
   t)
 
 (run-kb-tests)
