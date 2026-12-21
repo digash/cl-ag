@@ -873,27 +873,52 @@ not a MOCK-LLM, picks the first available low-cost summarizer in *COMPACTION-FAL
   "Minimum byte length of an older :TOOL-RESULT body eligible for batch pruning.")
 
 (defvar *stale-tool-prune-threshold-bytes* (* 120 1024)
-  "Total stale :TOOL-RESULT bytes required to trigger one cache-friendly batch pruning pass (~30k tokens).")
+  "Minimum total stale :TOOL-RESULT bytes required to trigger one batch pruning pass.")
+
+(defvar *stale-tool-prune-context-fraction* 0.75d0
+  "Fraction of a model's auto-compaction threshold that context must reach before pre-compaction tool pruning runs.")
+
+(defvar *stale-tool-prune-min-reclaim-ratio* 0.5d0
+  "Minimum fraction of total message bytes that stale :TOOL-RESULT bodies must represent before pruning invalidates the prompt cache.")
+
+(defun message-payload-length (msg)
+  "Return the character length of MSG's content, reasoning, and serialized tool calls."
+  (let ((chars (+ (length (or (getf msg :content) ""))
+                  (length (or (getf msg :reasoning) "")))))
+    (dolist (call (getf msg :tool-calls) chars)
+      (incf chars (length (tool-call-name call)))
+      (incf chars (length (tool-call-arguments-json call))))))
 
 (defun prune-stale-tool-results (messages &key (keep-recent *stale-tool-prune-keep-recent*)
                                                (min-bytes *stale-tool-prune-min-bytes*)
-                                               (threshold-bytes *stale-tool-prune-threshold-bytes*))
+                                               (threshold-bytes *stale-tool-prune-threshold-bytes*)
+                                               (min-reclaim-ratio *stale-tool-prune-min-reclaim-ratio*))
   "Batch-prune oversized stale :TOOL-RESULT bodies older than KEEP-RECENT messages ONLY when
-their aggregate size reaches THRESHOLD-BYTES (avoiding per-turn prompt-cache invalidation).
+their aggregate size reaches THRESHOLD-BYTES and at least MIN-RECLAIM-RATIO of total message
+bytes (so reclaiming them justifies invalidating the prompt cache).
 Returns (VALUES NEW-MESSAGES PRUNED-COUNT RECLAIMED-BYTES)."
   (let* ((len (length messages))
          (cutoff (- len keep-recent)))
     (if (<= cutoff 0)
         (values messages 0 0)
-        (let ((stale-bytes 0))
-          (loop for idx below cutoff
+        (let ((stale-bytes 0)
+              (total-bytes 0))
+          (loop for idx from 0
                 for msg in messages
-                for content = (and (eq (getf msg :role) :tool-result) (getf msg :content))
-                when (and (stringp content)
-                          (> (length content) min-bytes)
-                          (not (uiop:string-prefix-p "[Pruned " content)))
-                  do (incf stale-bytes (length content)))
-          (if (< stale-bytes threshold-bytes)
+                for content = (and (< idx cutoff)
+                                   (eq (getf msg :role) :tool-result)
+                                   (getf msg :content))
+                do (incf total-bytes (message-payload-length msg))
+                   (when (and (stringp content)
+                              (> (length content) min-bytes)
+                              (not (uiop:string-prefix-p "[Pruned " content)))
+                     (incf stale-bytes (length content))))
+          (if (or (< stale-bytes threshold-bytes)
+                  (and (realp min-reclaim-ratio)
+                       (plusp min-reclaim-ratio)
+                       (or (zerop total-bytes)
+                           (< (/ (float stale-bytes 0.0d0) total-bytes)
+                              min-reclaim-ratio))))
               (values messages 0 0)
               (let* ((pruned-count 0)
                      (reclaimed 0)
@@ -914,6 +939,28 @@ Returns (VALUES NEW-MESSAGES PRUNED-COUNT RECLAIMED-BYTES)."
                                           copy)
                                         msg))))
                 (values result pruned-count reclaimed)))))))
+
+(defun maybe-prune-stale-tool-results (session messages model-id)
+  "Run pre-compaction stale tool pruning on SESSION when auto-compaction is enabled and
+context usage has reached *STALE-TOOL-PRUNE-CONTEXT-FRACTION* of MODEL-ID's compaction threshold.
+Returns (VALUES NEW-MESSAGES PRUNED-COUNT RECLAIMED-BYTES)."
+  (if (and session (session-autocompact-p session))
+      (let* ((threshold (autocompact-threshold-for-model model-id))
+             (gate (floor (* threshold *stale-tool-prune-context-fraction*)))
+             (used (session-context-used-tokens session)))
+        (if (< used gate)
+            (values messages 0 0)
+            (multiple-value-bind (pruned-msgs pruned-count reclaimed)
+                (prune-stale-tool-results messages)
+              (when (plusp pruned-count)
+                (setf (session-messages session) pruned-msgs
+                      (session-image-context session) nil)
+                (when (plusp (session-last-input-tokens session))
+                  (setf (session-last-input-tokens session)
+                        (max 0 (- (session-last-input-tokens session)
+                                  (floor reclaimed 4))))))
+              (values pruned-msgs pruned-count reclaimed))))
+      (values messages 0 0)))
 
 (defun compact-session (session &key llm instructions (keep-recent 4))
   "Summarize older messages in SESSION using LLM while keeping recent turns intact.
@@ -1136,12 +1183,11 @@ Propagates dynamic scopes, hooks, and recursion depth across nested invocations.
                         (when (and session (not *isolate-session-from-image*))
                           (setf messages (sync-image-context session messages)))
                         (when session
+                          (setf (session-messages session) messages)
                           (multiple-value-bind (pruned-msgs pruned-count)
-                              (prune-stale-tool-results messages)
+                              (maybe-prune-stale-tool-results session messages model-id)
                             (when (plusp pruned-count)
-                              (setf messages pruned-msgs
-                                    (session-messages session) messages
-                                    (session-image-context session) nil))))
+                              (setf messages pruned-msgs))))
                         (when (and session (session-autocompact-p session))
                           (let ((threshold (autocompact-threshold-for-model model-id)))
                             (setf (session-messages session) messages)
