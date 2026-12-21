@@ -501,23 +501,76 @@ status, returned or signalled by Dexador, is reported by RESPONSES-ERROR-MESSAGE
     (json-object "role" (if (eq role :assistant) "assistant" "user")
                  "content" (coerce content 'vector))))
 
+(defun anthropic-cache-control ()
+  "Return an Anthropic ephemeral prompt-cache breakpoint marker."
+  (json-object "type" "ephemeral"))
+
+(defun build-anthropic-payload (model messages &key system tools (max-tokens 8192))
+  "Construct an Anthropic Messages API request payload with ephemeral prompt-cache breakpoints
+on the system prompt, last tool definition, and trailing non-assistant message."
+  (let* ((msg-vec (map 'vector #'anthropic-message messages))
+         (payload (json-object "model" model "max_tokens" max-tokens "messages" msg-vec)))
+    (when (and (stringp system) (plusp (length system)))
+      (setf (gethash "system" payload)
+            (vector (json-object "type" "text" "text" system
+                                 "cache_control" (anthropic-cache-control)))))
+    (when tools
+      (let ((tool-vec (coerce (loop for tool in tools
+                                    collect (json-object "name" (getf tool :name)
+                                                         "description" (getf tool :description)
+                                                         "input_schema" (getf tool :parameters)))
+                              'vector)))
+        (when (plusp (length tool-vec))
+          (setf (gethash "cache_control" (aref tool-vec (1- (length tool-vec))))
+                (anthropic-cache-control)))
+        (setf (gethash "tools" payload) tool-vec)))
+    ;; Place a rolling breakpoint on the last content block of the latest user/tool-result turn
+    (loop for idx from (1- (length msg-vec)) downto 0
+          for msg = (aref msg-vec idx)
+          when (equal (gethash "role" msg) "user")
+            do (let ((blocks (gethash "content" msg)))
+                 (when (and (vectorp blocks) (plusp (length blocks)))
+                   (let ((last-block (aref blocks (1- (length blocks)))))
+                     (when (hash-table-p last-block)
+                       (setf (gethash "cache_control" last-block) (anthropic-cache-control))))))
+               (return))
+    payload))
+
+(defun parse-anthropic-response (response)
+  "Parse an Anthropic Messages API JSON hash table into an LLM-RESPONSE struct,
+accounting for cache_read_input_tokens and cache_creation_input_tokens."
+  (let* ((blocks (gethash "content" response))
+         (text (with-output-to-string (out)
+                 (loop for block across blocks
+                       when (equal (gethash "type" block) "text")
+                         do (write-string (gethash "text" block) out))))
+         (uncached-in (or (json-get response "usage" "input_tokens") 0))
+         (cache-write (or (json-get response "usage" "cache_creation_input_tokens") 0))
+         (cache-read (or (json-get response "usage" "cache_read_input_tokens") 0))
+         (total-in (+ uncached-in cache-write cache-read)))
+    (when (equal (gethash "stop_reason" response) "max_tokens")
+      (error 'cl-ag-error :format-control "Anthropic response reached the output token limit."))
+    (make-llm-response
+     :text text
+     :input-tokens total-in
+     :cached-tokens cache-read
+     :output-tokens (or (json-get response "usage" "output_tokens") 0)
+     :tool-calls (loop for block across blocks
+                       when (equal (gethash "type" block) "tool_use")
+                         collect (make-tool-call-item
+                                  :id (gethash "id" block) :name (gethash "name" block)
+                                  :arguments (gethash "input" block)
+                                  :arguments-json (json:stringify (gethash "input" block)))))))
+
 (defmethod llm-complete ((backend anthropic-messages-llm) messages
                          &key system tools on-text-delta on-thought-delta)
-  "Request an Anthropic completion and return text, tool calls and token usage.
+  "Request an Anthropic completion with ephemeral prompt caching and return text, tool calls and usage.
 Prefer ANTHROPIC_API_KEY, then claudeAiOauth.accessToken read afresh from
 ~/.claude/.credentials.json, then the API key from pass."
   (declare (ignore on-thought-delta))
   (let* ((api-key (uiop:getenvp "ANTHROPIC_API_KEY"))
          (token (unless api-key (claude-oauth-token)))
-         (payload (json-object "model" (llm-model backend) "max_tokens" 8192
-                               "messages" (map 'vector #'anthropic-message messages))))
-    (when system (setf (gethash "system" payload) system))
-    (when tools
-      (setf (gethash "tools" payload)
-            (coerce (loop for tool in tools
-                          collect (json-object "name" (getf tool :name)
-                                               "description" (getf tool :description)
-                                               "input_schema" (getf tool :parameters))) 'vector)))
+         (payload (build-anthropic-payload (llm-model backend) messages :system system :tools tools)))
     (multiple-value-bind (body status)
         (http-post-json (concatenate 'string (provider-base-url "anthropic") "/messages")
                         payload :bearer-token token
@@ -527,21 +580,7 @@ Prefer ANTHROPIC_API_KEY, then claudeAiOauth.accessToken read afresh from
                                            (cons "x-api-key" (or api-key (required-api-key "ANTHROPIC_API_KEY"))))))
       (unless (= status 200)
         (error 'cl-ag-error :format-control "Anthropic HTTP ~d" :format-arguments (list status)))
-      (let* ((response (json:parse body))
-             (blocks (gethash "content" response))
-             (text (with-output-to-string (out)
-                     (loop for block across blocks
-                           when (equal (gethash "type" block) "text")
-                             do (write-string (gethash "text" block) out)))))
-        (when (equal (gethash "stop_reason" response) "max_tokens")
-          (error 'cl-ag-error :format-control "Anthropic response reached the output token limit."))
-        (when (and on-text-delta (plusp (length text))) (funcall on-text-delta text))
-        (make-llm-response
-         :text text :input-tokens (or (json-get response "usage" "input_tokens") 0)
-         :output-tokens (or (json-get response "usage" "output_tokens") 0)
-         :tool-calls (loop for block across blocks
-                           when (equal (gethash "type" block) "tool_use")
-                             collect (make-tool-call-item
-                                      :id (gethash "id" block) :name (gethash "name" block)
-                                      :arguments (gethash "input" block)
-                                      :arguments-json (json:stringify (gethash "input" block)))))))))
+      (let ((resp (parse-anthropic-response (json:parse body))))
+        (when (and on-text-delta (plusp (length (llm-response-text resp))))
+          (funcall on-text-delta (llm-response-text resp)))
+        resp))))

@@ -31,6 +31,8 @@ can be told apart."
   (cached-tokens 0 :type integer)
   (cost-usd 0.0d0 :type real)
   (last-input-tokens 0 :type integer)
+  (frozen-kb-block nil)
+  (frozen-kb-seq 0 :type integer)
   (image-context nil :type list)
   (created-at (iso-timestamp) :type string)
   (updated-at (iso-timestamp) :type string))
@@ -187,6 +189,8 @@ can be told apart."
                          :cached-tokens (session-cached-tokens session)
                          :cost-usd (coerce (session-cost-usd session) 'double-float)
                          :last-input-tokens (session-last-input-tokens session)
+                         :frozen-kb-block (session-frozen-kb-block session)
+                         :frozen-kb-seq (session-frozen-kb-seq session)
                          :created-at (session-created-at session)
                          :updated-at (session-updated-at session)
                          :messages (mapcar #'serialize-message-for-disk (session-messages session)))))
@@ -234,6 +238,8 @@ can be told apart."
                    (coerce (getf data :cost-usd) 'double-float)
                    0.0d0)
      :last-input-tokens (or (getf data :last-input-tokens) 0)
+     :frozen-kb-block (getf data :frozen-kb-block)
+     :frozen-kb-seq (or (getf data :frozen-kb-seq) 0)
      :created-at created
      :updated-at (or (getf data :updated-at) created)
      :messages messages)))
@@ -264,6 +270,8 @@ When SAVE is true, persist the forked session immediately."
                   :cached-tokens 0
                   :cost-usd 0.0d0
                   :last-input-tokens (session-last-input-tokens source)
+                  :frozen-kb-block (session-frozen-kb-block source)
+                  :frozen-kb-seq (session-frozen-kb-seq source)
                   :created-at now
                   :updated-at now
                   :messages (copy-list (session-messages source)))))
@@ -408,14 +416,32 @@ Strictly enforces :FOR-PROVIDER T so local-only org-wiki claims stay in the llm-
       (ignore-errors (funcall 'session-kb-context-snippet cwd :kb *controller-kb* :max-tokens 512))
       (values nil 0)))
 
-(defun build-system-prompt (cwd &key extra-system (system-mode "append"))
+(defun ensure-session-kb-context (session cwd)
+  "Freeze Turn-0 <kb_context> on SESSION so subsequent turns never mutate the system prompt
+and invalidate the provider prompt cache. Returns (VALUES XML-BLOCK-OR-NIL SEQ)."
+  (cond
+    ((null session)
+     (session-kb-context-block cwd))
+    ((eq (session-frozen-kb-block session) :none)
+     (values nil (session-frozen-kb-seq session)))
+    ((stringp (session-frozen-kb-block session))
+     (values (session-frozen-kb-block session) (session-frozen-kb-seq session)))
+    (t
+     (multiple-value-bind (blk seq) (session-kb-context-block cwd)
+       (setf (session-frozen-kb-block session) (or blk :none)
+             (session-frozen-kb-seq session) (or seq 0))
+       (values blk (or seq 0))))))
+
+(defun build-system-prompt (cwd &key extra-system (system-mode "append") (kb-block nil kb-block-supplied-p))
   "Assemble the system prompt from the runtime description, user/project AGENTS.md, APPEND_SYSTEM.md, skills, selective KB context, and client systemPrompt."
   (let* ((home (or (posix:getenv "HOME") ""))
          (global-agents (read-optional-text (format nil "~a/.config/cl-ag/AGENTS.md" home)))
          (append-sys (read-optional-text (format nil "~a/.config/cl-ag/APPEND_SYSTEM.md" home)))
          (project-agents (read-optional-text (format nil "~a/AGENTS.md" (string-right-trim "/" cwd))))
          (skills (load-available-skills cwd))
-         (kb-block (nth-value 0 (session-kb-context-block cwd)))
+         (kb-block (if kb-block-supplied-p
+                       kb-block
+                       (nth-value 0 (session-kb-context-block cwd))))
          (trimmed-extra (string-trim '(#\Space #\Tab #\Newline #\Return) (or extra-system ""))))
     (if (and (string-equal system-mode "replace") (plusp (length trimmed-extra)))
         (format nil "~a~%" trimmed-extra)
@@ -761,6 +787,57 @@ Never returns an OLDER slice containing only an existing compacted summary."
              (format out "TOOL RESULT (~a): ~a~%~%"
                      (or (getf msg :tool-call-id) "") snippet))))))))
 
+(defvar *autocompact-high-cost-input-rate* 4.0d0
+  "Per-million input USD rate at or above which a model uses *AUTOCOMPACT-HIGH-COST-MAX-TOKENS*.")
+
+(defvar *autocompact-high-cost-max-tokens* 260000
+  "Maximum context tokens before auto-compacting high-cost frontier models (e.g. claude-fable, gpt-6-astra).")
+
+(defvar *autocompact-default-max-tokens* 400000
+  "Maximum context tokens before auto-compacting standard large-window models.")
+
+(defvar *compaction-model* nil
+  "Optional explicit model ID for session compaction summaries. When NIL, high-cost models automatically
+fall back to a fast, low-cost summarizer model from models.json.")
+
+(defparameter *compaction-fallback-models*
+  '("gemini-3.8-flash" "gemini-3.7-flash" "gpt-5.4-mini" "gemini-4-hydrogen" "claude-sonnet-5-5")
+  "Ordered preference list of cheap, high-window models for summarizing expensive sessions.")
+
+(defun model-high-cost-p (model-id)
+  "Return T when MODEL-ID's input rate in models.json is >= *AUTOCOMPACT-HIGH-COST-INPUT-RATE*."
+  (let* ((spec (find-model-spec model-id))
+         (cost (and spec (getf spec :cost)))
+         (in-rate (and cost (getf cost :input))))
+    (and (realp in-rate) (>= in-rate *autocompact-high-cost-input-rate*))))
+
+(defun autocompact-threshold-for-model (model-id)
+  "Return the token threshold at which auto-compaction triggers for MODEL-ID.
+Caps high-cost 1M-window models at *AUTOCOMPACT-HIGH-COST-MAX-TOKENS* and standard 1M-window models
+at *AUTOCOMPACT-DEFAULT-MAX-TOKENS*, never exceeding 85% of the model's context window."
+  (let ((window-cap (floor (* (model-context-window model-id) 0.85)))
+        (cost-cap (if (model-high-cost-p model-id)
+                      *autocompact-high-cost-max-tokens*
+                      *autocompact-default-max-tokens*)))
+    (min window-cap cost-cap)))
+
+(defun select-compaction-backend (session &optional fallback-llm)
+  "Choose the LLM backend for compacting SESSION.
+Uses *COMPACTION-MODEL* if set; otherwise, when SESSION uses a high-cost model and FALLBACK-LLM is
+not a MOCK-LLM, picks the first available low-cost summarizer in *COMPACTION-FALLBACK-MODELS*."
+  (let* ((model-id (session-model session))
+         (override (and (stringp *compaction-model*)
+                        (plusp (length *compaction-model*))
+                        *compaction-model*))
+         (chosen-id (or override
+                        (when (and (not (typep fallback-llm 'mock-llm))
+                                   (model-high-cost-p model-id))
+                          (find-if #'find-model-spec *compaction-fallback-models*)))))
+    (cond
+      (chosen-id (make-model-backend chosen-id :reasoning-effort "low"))
+      (fallback-llm fallback-llm)
+      (t (make-model-backend model-id)))))
+
 (defun compact-session (session &key llm instructions (keep-recent 4))
   "Summarize older messages in SESSION using LLM while keeping recent turns intact.
 Returns (VALUES COMPACTED-P SUMMARY-OR-REASON)."
@@ -768,9 +845,8 @@ Returns (VALUES COMPACTED-P SUMMARY-OR-REASON)."
       (split-messages-for-compaction (session-messages session) keep-recent)
     (if (null older)
         (values nil "Session has too few turns to compact.")
-        (let* ((model-id (session-model session))
-               (active-llm (or llm *llm-backend*
-                               (make-model-backend model-id)))
+        (let* ((active-llm (or llm *llm-backend*
+                               (select-compaction-backend session)))
                (transcript (format-messages-for-compaction older))
                (prompt (format nil "Summarize this earlier coding session history concisely so work can continue seamlessly. Preserve goals, key decisions, modified file paths, exact symbol names, test results, and open next steps.~@[~%Additional instructions: ~a~]~%~%<history>~%~a~%</history>"
                                (when (and (stringp instructions) (plusp (length instructions)))
@@ -783,7 +859,9 @@ Returns (VALUES COMPACTED-P SUMMARY-OR-REASON)."
                 (cons (list :role :summary
                             :content (format nil "[Compacted session summary]~%~a" summary))
                       recent)
-                (session-image-context session) nil)
+                (session-image-context session) nil
+                ;; Allow the freshly compacted prefix to capture the latest frozen KB snapshot once
+                (session-frozen-kb-block session) nil)
           (setf (session-last-input-tokens session)
                 (estimate-messages-tokens (session-messages session)))
           (record-session-llm-usage session active-llm resp)
@@ -934,49 +1012,53 @@ Propagates dynamic scopes, hooks, and recursion depth across nested invocations.
         (let ((val (hook-effect-payload supplied)))
           (dispatch-hooks :invoke :exit (list :task task :status :completed :result val))
           (return-from invoke val))))
-    (when (and *autoinject-kb-context-p* *controller-kb* (not *isolate-session-from-image*))
-      (when (find-class 'kb-context-delta-hook nil)
-        (let ((start-seq (or (nth-value 1 (session-kb-context-block active-cwd)) 0)))
-          (push (make-instance 'kb-context-delta-hook
-                               :kb *controller-kb*
-                               :cwd active-cwd
-                               :last-seq start-seq)
-                *active-hooks*))))
-    (let* ((system (build-system-prompt active-cwd
-                                        :extra-system (and session (session-system-prompt session))
-                                        :system-mode (or (and session (session-system-prompt-mode session))
-                                                         "append")))
-           (schemas (tool-schemas active-tools))
-           (user-msg (list :role :user :content task :images images))
-           (messages (if session
-                         (append (complete-interrupted-tool-results (session-messages session))
-                                 (list user-msg))
-                         (list user-msg)))
-           (final-result ""))
-      (unwind-protect
-           (loop for iteration from 0
-                 do (when (cancelled-p)
-                      (error 'agent-aborted :format-control "Turn cancelled."))
-                    (when (and session (not *isolate-session-from-image*))
-                      (setf messages (sync-image-context session messages)))
-                    (when (and session (session-autocompact-p session))
-                      (let ((threshold (floor (* (model-context-window model-id) 0.85))))
-                        (setf (session-messages session) messages)
-                        (when (>= (session-context-used-tokens session) threshold)
-                          (let ((comp-res (when (and *active-attempt-budget*
-                                                     (fboundp 'enforce-budget-before-dispatch))
-                                            (funcall 'enforce-budget-before-dispatch
-                                                     *active-attempt-budget*
-                                                     :kind :compaction
-                                                     :input-tokens (session-context-used-tokens session)))))
-                            (multiple-value-bind (compacted)
-                                (ignore-errors (compact-session session :llm active-llm))
-                              (when (and comp-res (fboundp 'reconcile-budget))
-                                (funcall 'reconcile-budget *active-attempt-budget* comp-res
-                                         :outcome (if compacted :ok :unknown)))
-                              (when compacted
-                                (setf messages (session-messages session))
-                                (when on-usage-update (funcall on-usage-update session))))))))
+    (multiple-value-bind (frozen-kb-block frozen-kb-seq)
+        (ensure-session-kb-context session active-cwd)
+      (let ((delta-hook nil))
+        (when (and *autoinject-kb-context-p* *controller-kb* (not *isolate-session-from-image*))
+          (when (find-class 'kb-context-delta-hook nil)
+            (setf delta-hook (make-instance 'kb-context-delta-hook
+                                            :kb *controller-kb*
+                                            :cwd active-cwd
+                                            :last-seq frozen-kb-seq))
+            (push delta-hook *active-hooks*)))
+        (let* ((system (build-system-prompt active-cwd
+                                            :extra-system (and session (session-system-prompt session))
+                                            :system-mode (or (and session (session-system-prompt-mode session))
+                                                             "append")
+                                            :kb-block frozen-kb-block))
+               (schemas (tool-schemas active-tools))
+               (user-msg (list :role :user :content task :images images))
+               (messages (if session
+                             (append (complete-interrupted-tool-results (session-messages session))
+                                     (list user-msg))
+                             (list user-msg)))
+               (final-result ""))
+          (unwind-protect
+               (loop for iteration from 0
+                     do (when (cancelled-p)
+                          (error 'agent-aborted :format-control "Turn cancelled."))
+                        (when (and session (not *isolate-session-from-image*))
+                          (setf messages (sync-image-context session messages)))
+                        (when (and session (session-autocompact-p session))
+                          (let ((threshold (autocompact-threshold-for-model model-id)))
+                            (setf (session-messages session) messages)
+                            (when (>= (session-context-used-tokens session) threshold)
+                              (let ((comp-res (when (and *active-attempt-budget*
+                                                         (fboundp 'enforce-budget-before-dispatch))
+                                                (funcall 'enforce-budget-before-dispatch
+                                                         *active-attempt-budget*
+                                                         :kind :compaction
+                                                         :input-tokens (session-context-used-tokens session))))
+                                    (comp-llm (select-compaction-backend session active-llm)))
+                                (multiple-value-bind (compacted)
+                                    (ignore-errors (compact-session session :llm comp-llm))
+                                  (when (and comp-res (fboundp 'reconcile-budget))
+                                    (funcall 'reconcile-budget *active-attempt-budget* comp-res
+                                             :outcome (if compacted :ok :unknown)))
+                                  (when compacted
+                                    (setf messages (session-messages session))
+                                    (when on-usage-update (funcall on-usage-update session))))))))
                     (let* ((enter-effects (dispatch-hooks :llm-query :enter
                                                           (list :messages messages :model (llm-model active-llm))
                                                           :iteration iteration))
@@ -1086,5 +1168,8 @@ Propagates dynamic scopes, hooks, and recursion depth across nested invocations.
                                 (when steered
                                   (setf messages (append messages steered)))))))))
         (when session
+          (when (and delta-hook (slot-exists-p delta-hook 'last-seq))
+            (setf (session-frozen-kb-seq session)
+                  (max (session-frozen-kb-seq session) (slot-value delta-hook 'last-seq))))
           (setf (session-messages session)
-                (complete-interrupted-tool-results messages)))))))
+                (complete-interrupted-tool-results messages)))))))))

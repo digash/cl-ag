@@ -2715,6 +2715,80 @@ one is announced to the other, and the image outlives every client."
       (cl-ag:set-permission-mode old-mode)
       (if old-state (sb-posix:setenv "XDG_STATE_HOME" old-state 1) (sb-posix:unsetenv "XDG_STATE_HOME")))))
 
+(defun check-token-and-cache-quick-wins (root)
+  "Verify frozen Turn-0 <kb_context> caching, cost-aware auto-compaction thresholds,
+cheaper compaction summarizer selection, Anthropic ephemeral cache_control breakpoints,
+and tightened inline tool output caps."
+  ;; 1. Inline output cap tightened to 24KB / 500 lines
+  (assert (= cl-ag::*max-inline-bytes* (* 24 1024)))
+  (assert (= cl-ag::*max-inline-lines* 500))
+  ;; 2. Cost-aware auto-compaction thresholds & cheaper summarizer selection
+  (let* ((cat-path (format nil "~a/models-token-opt.json" root))
+         (old-env (sb-posix:getenv "CL_AG_MODELS_FILE"))
+         (old-gw cl-ag::*gateway-name*))
+    (unwind-protect
+         (progn
+           (with-open-file (out cat-path :direction :output :if-exists :supersede :external-format :utf-8)
+             (write-string
+              "{\"providers\":{\"gpa\":{\"baseUrl\":\"https://example.invalid/v1\",\"models\":[
+                {\"id\":\"claude-fable-5-2\",\"name\":\"Fable\",\"contextWindow\":1000000,\"cost\":{\"input\":7.4,\"output\":37.0,\"cacheRead\":0.185}},
+                {\"id\":\"gemini-4-neon\",\"name\":\"Neon\",\"contextWindow\":983040,\"cost\":{\"input\":3.0,\"output\":15.0,\"cacheRead\":0.15}},
+                {\"id\":\"small-200k\",\"name\":\"Small\",\"contextWindow\":200000,\"cost\":{\"input\":4.6,\"output\":23.0,\"cacheRead\":0.46}},
+                {\"id\":\"gemini-3.8-flash\",\"name\":\"Flash\",\"contextWindow\":1048576,\"cost\":{\"input\":0.75,\"output\":3.75,\"cacheRead\":0.075}}
+              ]}}}"
+              out))
+           (sb-posix:setenv "CL_AG_MODELS_FILE" cat-path 1)
+           (setf cl-ag::*gateway-name* "gpa"
+                 cl-ag::*model-specs-cache* nil)
+           (assert (= 260000 (cl-ag::autocompact-threshold-for-model "claude-fable-5-2")))
+           (assert (= 400000 (cl-ag::autocompact-threshold-for-model "gemini-4-neon")))
+           (assert (= 170000 (cl-ag::autocompact-threshold-for-model "small-200k")))
+           (let* ((cwd-str (namestring root))
+                  (exp-sess (cl-ag:make-session :cwd cwd-str :model "claude-fable-5-2"))
+                  (cheap-sess (cl-ag:make-session :cwd cwd-str :model "gemini-4-neon"))
+                  (b1 (cl-ag::select-compaction-backend exp-sess))
+                  (b2 (cl-ag::select-compaction-backend cheap-sess)))
+             (assert (string= "gemini-3.8-flash" (cl-ag::llm-model b1)))
+             (assert (string= "gemini-4-neon" (cl-ag::llm-model b2)))))
+      (setf cl-ag::*gateway-name* old-gw
+            cl-ag::*model-specs-cache* nil)
+      (if old-env
+          (sb-posix:setenv "CL_AG_MODELS_FILE" old-env 1)
+          (sb-posix:unsetenv "CL_AG_MODELS_FILE"))))
+  ;; 3. Frozen Turn-0 <kb_context> on session (never mutates mid-session)
+  (let* ((cwd-str (namestring root))
+         (sess (cl-ag:make-session :cwd cwd-str :model "gemini-4-neon")))
+    (setf (cl-ag::session-frozen-kb-block sess) "<kb_context seq=\"10\">frozen</kb_context>"
+          (cl-ag::session-frozen-kb-seq sess) 10)
+    (multiple-value-bind (blk seq) (cl-ag::ensure-session-kb-context sess cwd-str)
+      (assert (string= "<kb_context seq=\"10\">frozen</kb_context>" blk))
+      (assert (= 10 seq))))
+  ;; 4. Anthropic ephemeral cache_control breakpoints + cache_read/cache_write accounting
+  (let* ((payload (cl-ag::build-anthropic-payload
+                   "claude-opus-5-5"
+                   (list (list :role :user :content "hello"))
+                   :system "sys prompt"
+                   :tools (list (list :name "read" :description "Read" :parameters (cl-ag:json-object "type" "object")))))
+         (sys (gethash "system" payload))
+         (tools (gethash "tools" payload))
+         (msgs (gethash "messages" payload))
+         (last-msg-blocks (gethash "content" (aref msgs 0))))
+    (assert (vectorp sys))
+    (assert (equal "ephemeral" (cl-ag::json-get (aref sys 0) "cache_control" "type")))
+    (assert (equal "ephemeral" (cl-ag::json-get (aref tools 0) "cache_control" "type")))
+    (assert (equal "ephemeral" (cl-ag::json-get (aref last-msg-blocks 0) "cache_control" "type"))))
+  (let* ((raw-resp (cl-ag:json-object
+                    "content" (vector (cl-ag:json-object "type" "text" "text" "ok"))
+                    "stop_reason" "end_turn"
+                    "usage" (cl-ag:json-object "input_tokens" 100
+                                               "cache_creation_input_tokens" 500
+                                               "cache_read_input_tokens" 9400
+                                               "output_tokens" 50)))
+         (parsed (cl-ag::parse-anthropic-response raw-resp)))
+    (assert (= 10000 (cl-ag:llm-response-input-tokens parsed)))
+    (assert (= 9400 (cl-ag::llm-response-cached-tokens parsed)))
+    (assert (= 50 (cl-ag:llm-response-output-tokens parsed)))))
+
 (let ((old-models (sb-posix:getenv "CL_AG_MODELS_FILE"))
       (old-state (sb-posix:getenv "XDG_STATE_HOME"))
       (repo-models (namestring (merge-pathnames "models.json" *load-truename*))))
@@ -2751,7 +2825,8 @@ one is announced to the other, and the image outlives every client."
            (check-image-code-update-form)
            (check-acp-large-image root)
            (check-image-calls root)
-           (check-controller-and-relay root)))
+           (check-controller-and-relay root)
+           (check-token-and-cache-quick-wins root)))
     (if old-models
         (sb-posix:setenv "CL_AG_MODELS_FILE" old-models 1)
         (sb-posix:unsetenv "CL_AG_MODELS_FILE"))

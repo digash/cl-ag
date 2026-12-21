@@ -34,10 +34,10 @@ returning (VALUES BODY-OR-STREAM STATUS RESPONSE-HEADERS).")
   "medium"
   "Default reasoning effort level advertised and sent for reasoning models.")
 
-(defparameter *max-inline-bytes* (* 50 1024)
+(defparameter *max-inline-bytes* (* 24 1024)
   "Maximum UTF-8 bytes kept inline for tool and command output before spilling.")
 
-(defparameter *max-inline-lines* 2000
+(defparameter *max-inline-lines* 500
   "Maximum lines kept inline for tool and command output before spilling.")
 
 (defun json-object (&rest pairs)
