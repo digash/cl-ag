@@ -38,8 +38,10 @@ can be told apart."
   (updated-at (iso-timestamp) :type string))
 
 (defun normalize-cwd-path (path)
-  "Normalize directory PATH string by removing trailing slashes except root."
-  (let ((raw (or path "")))
+  "Normalize directory PATH string or pathname by removing trailing slashes except root."
+  (let ((raw (cond ((pathnamep path) (namestring path))
+                   ((stringp path) path)
+                   (t ""))))
     (if (or (zerop (length raw)) (string= raw "/"))
         raw
         (let ((trimmed (string-right-trim "/" raw)))
@@ -433,11 +435,24 @@ and invalidate the provider prompt cache. Returns (VALUES XML-BLOCK-OR-NIL SEQ).
        (values blk (or seq 0))))))
 
 (defun build-system-prompt (cwd &key extra-system (system-mode "append") (kb-block nil kb-block-supplied-p))
-  "Assemble the system prompt from the runtime description, user/project AGENTS.md, APPEND_SYSTEM.md, skills, selective KB context, and client systemPrompt."
+  "Assemble the system prompt from the runtime description, KB global/project knowledge (falling back to
+AGENTS.md and APPEND_SYSTEM.md when KB is offline or empty), skills, selective KB context, and client systemPrompt."
   (let* ((home (or (posix:getenv "HOME") ""))
-         (global-agents (read-optional-text (format nil "~a/.config/cl-ag/AGENTS.md" home)))
-         (append-sys (read-optional-text (format nil "~a/.config/cl-ag/APPEND_SYSTEM.md" home)))
-         (project-agents (read-optional-text (format nil "~a/AGENTS.md" (string-right-trim "/" cwd))))
+         (proj-scope (and (fboundp 'cwd-project-scope) (funcall 'cwd-project-scope cwd)))
+         (kb-ctx (when (and *controller-kb* (fboundp 'session-kb-provider-context))
+                   (ignore-errors (funcall 'session-kb-provider-context *controller-kb* cwd))))
+         (kb-policy (when (and *controller-kb* kb-ctx (fboundp 'kb-render-always-instructions))
+                      (funcall 'kb-render-always-instructions *controller-kb* kb-ctx "global"
+                               :kinds '("policy") :max-chars 8000)))
+         (kb-global (when (and *controller-kb* kb-ctx (fboundp 'kb-render-always-instructions))
+                      (funcall 'kb-render-always-instructions *controller-kb* kb-ctx "global"
+                               :kinds '("instruction" "feedback") :max-chars 16000)))
+         (kb-project (when (and *controller-kb* kb-ctx proj-scope (fboundp 'kb-render-always-instructions))
+                       (funcall 'kb-render-always-instructions *controller-kb* kb-ctx proj-scope
+                                :kinds '("instruction" "feedback") :max-chars 16000)))
+         (append-sys (or kb-policy (read-optional-text (format nil "~a/.config/cl-ag/APPEND_SYSTEM.md" home))))
+         (global-agents (or kb-global (read-optional-text (format nil "~a/.config/cl-ag/AGENTS.md" home))))
+         (project-agents (or kb-project (read-optional-text (format nil "~a/AGENTS.md" (string-right-trim "/" cwd)))))
          (skills (load-available-skills cwd))
          (kb-block (if kb-block-supplied-p
                        kb-block
@@ -450,10 +465,14 @@ and invalidate the provider prompt cache. Returns (VALUES XML-BLOCK-OR-NIL SEQ).
           (when (and append-sys (not (section-body-present-p append-sys project-agents)))
             (format out "~%~a~%" append-sys))
           (when global-agents
-            (format out "~%<global_instructions>~%~a~%</global_instructions>~%" global-agents))
+            (format out "~%<global_instructions~@[ source=\"~a\"~]>~%~a~%</global_instructions>~%"
+                    (when kb-global "kb") global-agents))
           (when project-agents
-            (format out "~%<project_instructions path=\"~a/AGENTS.md\">~%~a~%</project_instructions>~%"
-                    (string-right-trim "/" cwd) project-agents))
+            (if kb-project
+                (format out "~%<project_instructions scope=\"~a\" source=\"kb\">~%~a~%</project_instructions>~%"
+                        proj-scope project-agents)
+                (format out "~%<project_instructions path=\"~a/AGENTS.md\">~%~a~%</project_instructions>~%"
+                        (string-right-trim "/" cwd) project-agents)))
           (when skills
             (format out "~%<available_skills>~%")
             (dolist (skill skills)
@@ -533,11 +552,20 @@ and invalidate the provider prompt cache. Returns (VALUES XML-BLOCK-OR-NIL SEQ).
       (error 'cl-ag-error :format-control "Unknown model ~a in models.json."
                           :format-arguments (list model))))
 
+(defun anthropic-model-p (model-id)
+  "Return T when MODEL-ID is a Claude model that supports the Anthropic Messages API (/v1/messages)."
+  (and (stringp model-id)
+       (uiop:string-prefix-p "claude-" (string-downcase model-id))))
+
 (defun make-model-backend (model &key prompt-cache-key reasoning-effort)
-  "Create the configured backend for MODEL with its session-specific options."
+  "Create the configured backend for MODEL with its session-specific options.
+Routes Claude models (direct or through GPA) to ANTHROPIC-MESSAGES-LLM for native ephemeral prompt caching."
   (let ((provider (model-provider model)))
-    (if (equal provider "anthropic")
-        (make-instance 'anthropic-messages-llm :model model)
+    (if (or (equal provider "anthropic") (anthropic-model-p model))
+        (make-instance 'anthropic-messages-llm :model model
+                       :base-url (provider-base-url provider)
+                       :key-variable (provider-key-variable provider)
+                       :reasoning-effort reasoning-effort)
         (make-instance 'responses-llm :model model
                        :base-url (provider-base-url provider)
                        :key-variable (provider-key-variable provider)
@@ -838,6 +866,55 @@ not a MOCK-LLM, picks the first available low-cost summarizer in *COMPACTION-FAL
       (fallback-llm fallback-llm)
       (t (make-model-backend model-id)))))
 
+(defvar *stale-tool-prune-keep-recent* 8
+  "Number of trailing messages always preserved verbatim when batch-pruning stale tool outputs.")
+
+(defvar *stale-tool-prune-min-bytes* 2048
+  "Minimum byte length of an older :TOOL-RESULT body eligible for batch pruning.")
+
+(defvar *stale-tool-prune-threshold-bytes* (* 120 1024)
+  "Total stale :TOOL-RESULT bytes required to trigger one cache-friendly batch pruning pass (~30k tokens).")
+
+(defun prune-stale-tool-results (messages &key (keep-recent *stale-tool-prune-keep-recent*)
+                                               (min-bytes *stale-tool-prune-min-bytes*)
+                                               (threshold-bytes *stale-tool-prune-threshold-bytes*))
+  "Batch-prune oversized stale :TOOL-RESULT bodies older than KEEP-RECENT messages ONLY when
+their aggregate size reaches THRESHOLD-BYTES (avoiding per-turn prompt-cache invalidation).
+Returns (VALUES NEW-MESSAGES PRUNED-COUNT RECLAIMED-BYTES)."
+  (let* ((len (length messages))
+         (cutoff (- len keep-recent)))
+    (if (<= cutoff 0)
+        (values messages 0 0)
+        (let ((stale-bytes 0))
+          (loop for idx below cutoff
+                for msg in messages
+                for content = (and (eq (getf msg :role) :tool-result) (getf msg :content))
+                when (and (stringp content)
+                          (> (length content) min-bytes)
+                          (not (uiop:string-prefix-p "[Pruned " content)))
+                  do (incf stale-bytes (length content)))
+          (if (< stale-bytes threshold-bytes)
+              (values messages 0 0)
+              (let* ((pruned-count 0)
+                     (reclaimed 0)
+                     (result
+                      (loop for idx from 0
+                            for msg in messages
+                            collect (if (and (< idx cutoff)
+                                             (eq (getf msg :role) :tool-result)
+                                             (stringp (getf msg :content))
+                                             (> (length (getf msg :content)) min-bytes)
+                                             (not (uiop:string-prefix-p "[Pruned " (getf msg :content))))
+                                        (let* ((old-len (length (getf msg :content)))
+                                               (copy (copy-list msg)))
+                                          (incf pruned-count)
+                                          (incf reclaimed old-len)
+                                          (setf (getf copy :content)
+                                                (format nil "[Pruned ~:d bytes of earlier tool output]" old-len))
+                                          copy)
+                                        msg))))
+                (values result pruned-count reclaimed)))))))
+
 (defun compact-session (session &key llm instructions (keep-recent 4))
   "Summarize older messages in SESSION using LLM while keeping recent turns intact.
 Returns (VALUES COMPACTED-P SUMMARY-OR-REASON)."
@@ -907,32 +984,50 @@ controller stores them, or NIL when it is."
     (append (butlast messages) (list newest))))
 
 (defun push-image-context (session messages)
-  "Store MESSAGES, serialized, as SESSION's context in the image and remember what was stored."
+  "Store MESSAGES, serialized, as SESSION's context in the image and remember what was stored.
+If the worker exits unexpectedly, clear cached image context and let the turn continue cleanly."
   (let ((serialized (mapcar #'serialize-message-for-disk messages)))
-    (worker-set-context (ensure-worker-client (session-cwd session)) (session-id session) serialized)
-    (setf (session-image-context session) serialized)))
+    (handler-case
+        (progn
+          (worker-set-context (ensure-worker-client (session-cwd session)) (session-id session) serialized)
+          (setf (session-image-context session) serialized))
+      (agent-aborted (c) (error c))
+      (cl-ag-error (c)
+        (setf (session-image-context session) nil)
+        (ignore-errors
+          (format *error-output* "~&[cl-ag] Ignoring worker error during context push: ~a~%" c)
+          (finish-output *error-output*))
+        nil))))
 
 (defun sync-image-context (session messages)
   "Before a model call, read SESSION's context from the image and return the messages to send.
 When it differs from what was last stored, a well-formed edit is adopted, followed by the
 MESSAGES added since, and a malformed one is reverted with an error appended to the newest
-message; the result is stored back. With nothing stored yet, or no context in the image,
-MESSAGES are returned unchanged."
+message; the result is stored back. With nothing stored yet, no context in the image, or if
+the worker exited unexpectedly, MESSAGES are returned unchanged so the turn continues cleanly."
   (let ((pushed (session-image-context session)))
     (if (null pushed)
         messages
-        (multiple-value-bind (context present error)
-            (worker-get-context (ensure-worker-client (session-cwd session)) (session-id session))
-          (if (or (not present) (and (null error) (equal context pushed)))
-              messages
-              (let* ((reason (or error (malformed-context-reason context)))
-                     (next (if reason
-                               (append-line-to-newest
-                                messages (format nil "[Context edit reverted: ~a]" reason))
-                               (append (mapcar #'deserialize-message-from-disk context)
-                                       (nthcdr (length pushed) messages)))))
-                (push-image-context session next)
-                next))))))
+        (handler-case
+            (multiple-value-bind (context present error)
+                (worker-get-context (ensure-worker-client (session-cwd session)) (session-id session))
+              (if (or (not present) (and (null error) (equal context pushed)))
+                  messages
+                  (let* ((reason (or error (malformed-context-reason context)))
+                         (next (if reason
+                                   (append-line-to-newest
+                                    messages (format nil "[Context edit reverted: ~a]" reason))
+                                   (append (mapcar #'deserialize-message-from-disk context)
+                                           (nthcdr (length pushed) messages)))))
+                    (push-image-context session next)
+                    next)))
+          (agent-aborted (c) (error c))
+          (cl-ag-error (c)
+            (setf (session-image-context session) nil)
+            (ignore-errors
+              (format *error-output* "~&[cl-ag] Ignoring worker error during context sync: ~a~%" c)
+              (finish-output *error-output*))
+            messages)))))
 
 (defun usage-meter-line (session turn start)
   "Return the usage line for TURN of the prompt that began at internal real time START: context
@@ -1040,6 +1135,13 @@ Propagates dynamic scopes, hooks, and recursion depth across nested invocations.
                           (error 'agent-aborted :format-control "Turn cancelled."))
                         (when (and session (not *isolate-session-from-image*))
                           (setf messages (sync-image-context session messages)))
+                        (when session
+                          (multiple-value-bind (pruned-msgs pruned-count)
+                              (prune-stale-tool-results messages)
+                            (when (plusp pruned-count)
+                              (setf messages pruned-msgs
+                                    (session-messages session) messages
+                                    (session-image-context session) nil))))
                         (when (and session (session-autocompact-p session))
                           (let ((threshold (autocompact-threshold-for-model model-id)))
                             (setf (session-messages session) messages)

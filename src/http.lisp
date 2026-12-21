@@ -187,14 +187,61 @@ project's state directory, where the image can read it, and return its path."
                path)
           (if stream (close stream) (posix:close fd)))))))
 
+(defun boilerplate-line-p (line)
+  "Return T when LINE is purely repetitive mechanical build/log boilerplate safe to fold in runs."
+  (let ((s (string-left-trim '(#\Space #\Tab) line)))
+    (or (and (or (uiop:string-prefix-p "Symlinking /" s)
+                 (uiop:string-prefix-p "Removing /" s)
+                 (uiop:string-prefix-p "Skipping /" s))
+             (not (null (search "... done" s))))
+        (uiop:string-prefix-p "Removed /" s)
+        (uiop:string-prefix-p "; note:" s)
+        (not (null (search "BUFFER-POOL: Refreshing " s)))
+        (not (null (search "graph-db buffer-pool.lisp" s)))
+        (uiop:string-prefix-p "substitute:" s))))
+
+(defun collapse-boilerplate-lines (text &key (min-run 4))
+  "Collapse runs of >= MIN-RUN consecutive mechanical boilerplate lines into a single summary line.
+Never touches errors, warnings, stack traces, diffs, or non-boilerplate output."
+  (if (or (not (stringp text)) (< (length text) 256))
+      text
+      (let ((lines (uiop:split-string text :separator '(#\Newline)))
+            (out nil)
+            (run nil)
+            (changed nil))
+        (flet ((flush-run ()
+                 (when run
+                   (let ((n (length run)))
+                     (if (>= n min-run)
+                         (let* ((first-line (car (last run)))
+                                (preview (if (> (length first-line) 72)
+                                             (subseq first-line 0 72)
+                                             first-line)))
+                           (setf changed t)
+                           (push (format nil "[~d repetitive lines omitted; first: ~a]" n preview) out))
+                         (dolist (l (nreverse run)) (push l out))))
+                   (setf run nil))))
+          (dolist (line lines)
+            (if (boilerplate-line-p line)
+                (push line run)
+                (progn (flush-run) (push line out))))
+          (flush-run))
+        (if changed
+            (format nil "~{~a~^~%~}" (nreverse out))
+            text))))
+
 (defun truncate-utf8-with-spill (prefix text &key (max-bytes *max-inline-bytes*)
-                                                  (max-lines *max-inline-lines*))
+                                                  (max-lines *max-inline-lines*)
+                                                  (collapse-boilerplate t))
   "Truncate TEXT to MAX-BYTES of UTF-8 and MAX-LINES, spilling full TEXT with WRITE-PRIVATE-SPILL.
+When COLLAPSE-BOILERPLATE is true, folds long runs of repetitive mechanical lines before truncation.
 Returns (VALUES INLINE-TEXT TRUNCATED-P FULL-PATH)."
-  (let ((bytes 0)
-        (lines 0)
-        (end 0))
-    (loop for char across text
+  (let* ((raw (or text ""))
+         (source (if collapse-boilerplate (collapse-boilerplate-lines raw) raw))
+         (bytes 0)
+         (lines 0)
+         (end 0))
+    (loop for char across source
           for code = (char-code char)
           for width = (cond ((< code #x80) 1)
                             ((< code #x800) 2)
@@ -206,9 +253,9 @@ Returns (VALUES INLINE-TEXT TRUNCATED-P FULL-PATH)."
              (incf end)
              (when (char= char #\Newline)
                (incf lines)))
-    (if (= end (length text))
-        (values text nil nil)
-        (values (subseq text 0 end) t (write-private-spill prefix text)))))
+    (if (= end (length source))
+        (values source nil nil)
+        (values (subseq source 0 end) t (write-private-spill prefix raw)))))
 
 (defun sha256-hex (text)
   "Return the lowercase hexadecimal SHA-256 digest of UTF-8 string TEXT."

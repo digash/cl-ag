@@ -2787,7 +2787,147 @@ and tightened inline tool output caps."
          (parsed (cl-ag::parse-anthropic-response raw-resp)))
     (assert (= 10000 (cl-ag:llm-response-input-tokens parsed)))
     (assert (= 9400 (cl-ag::llm-response-cached-tokens parsed)))
-    (assert (= 50 (cl-ag:llm-response-output-tokens parsed)))))
+    (assert (= 50 (cl-ag:llm-response-output-tokens parsed))))
+  ;; 5. GPA routes claude-* models to anthropic-messages-llm, coalesces parallel tool results,
+  ;;    never emits empty content, and streams Anthropic SSE cleanly
+  (let* ((cat-path (format nil "~a/models-claude-gpa.json" root))
+         (old-env (sb-posix:getenv "CL_AG_MODELS_FILE"))
+         (old-gw cl-ag::*gateway-name*)
+         (old-key-var cl-ag::*gateway-key-variable*)
+         (old-url cl-ag::*gateway-base-url*))
+    (unwind-protect
+         (progn
+           (with-open-file (out cat-path :direction :output :if-exists :supersede :external-format :utf-8)
+             (write-string
+              "{\"providers\":{\"gpa\":{\"baseUrl\":\"https://gpa.invalid/v1\",\"models\":[
+                {\"id\":\"claude-fable-5-2\",\"name\":\"Fable\",\"contextWindow\":1000000,\"cost\":{\"input\":7.4,\"output\":37.0,\"cacheRead\":0.185}},
+                {\"id\":\"gemini-4-neon\",\"name\":\"Neon\",\"contextWindow\":983040,\"cost\":{\"input\":3.0,\"output\":15.0,\"cacheRead\":0.15}}
+              ]}}}"
+              out))
+           (sb-posix:setenv "CL_AG_MODELS_FILE" cat-path 1)
+           (setf cl-ag::*gateway-name* "gpa"
+                 cl-ag::*gateway-key-variable* "GPA_API_KEY"
+                 cl-ag::*gateway-base-url* "https://gpa.invalid/v1"
+                 cl-ag::*model-specs-cache* nil)
+           (let ((cb (cl-ag::make-model-backend "claude-fable-5-2"))
+                 (gb (cl-ag::make-model-backend "gemini-4-neon")))
+             (assert (typep cb 'cl-ag::anthropic-messages-llm))
+             (assert (equal "https://gpa.invalid/v1" (cl-ag::llm-base-url cb)))
+             (assert (equal "GPA_API_KEY" (cl-ag::llm-key-variable cb)))
+             (assert (typep gb 'cl-ag:responses-llm))))
+      (setf cl-ag::*gateway-name* old-gw
+            cl-ag::*gateway-key-variable* old-key-var
+            cl-ag::*gateway-base-url* old-url
+            cl-ag::*model-specs-cache* nil)
+      (if old-env
+          (sb-posix:setenv "CL_AG_MODELS_FILE" old-env 1)
+          (sb-posix:unsetenv "CL_AG_MODELS_FILE"))))
+  ;; Coalesce parallel tool results & guard empty content
+  (let* ((seq (cl-ag::anthropic-messages-sequence
+               (list (list :role :user :content "")
+                     (list :role :assistant :content "")
+                     (list :role :tool-result :tool-call-id "tc1" :content "r1")
+                     (list :role :tool-result :tool-call-id "tc2" :content "r2")))))
+    (assert (= 3 (length seq)))
+    (assert (= 1 (length (gethash "content" (aref seq 0)))))
+    (assert (= 1 (length (gethash "content" (aref seq 1)))))
+    (assert (equal "user" (gethash "role" (aref seq 2))))
+    (assert (= 2 (length (gethash "content" (aref seq 2))))))
+  ;; Parse Anthropic SSE stream (text, thinking, tool_use, cache_read)
+  (let* ((sse (format nil
+                      "event: message_start~%data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":50,\"cache_creation_input_tokens\":200,\"cache_read_input_tokens\":4750,\"output_tokens\":0}}}~%~%~
+event: content_block_start~%data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}~%~%~
+event: content_block_delta~%data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"plan\"}}~%~%~
+event: content_block_start~%data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}~%~%~
+event: content_block_delta~%data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}~%~%~
+event: content_block_start~%data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"read\",\"input\":{}}}~%~%~
+event: content_block_delta~%data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"a.lisp\\\"}\"}}~%~%~
+event: message_delta~%data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":42}}~%~%"))
+         (text-seen nil)
+         (thought-seen nil)
+         (resp (with-input-from-string (in sse)
+                 (cl-ag::parse-anthropic-sse-stream
+                  in
+                  :on-text-delta (lambda (s) (push s text-seen))
+                  :on-thought-delta (lambda (s) (push s thought-seen))))))
+    (assert (equal "done" (cl-ag:llm-response-text resp)))
+    (assert (equal "plan" (cl-ag::llm-response-reasoning resp)))
+    (assert (= 5000 (cl-ag:llm-response-input-tokens resp)))
+    (assert (= 4750 (cl-ag::llm-response-cached-tokens resp)))
+    (assert (= 42 (cl-ag:llm-response-output-tokens resp)))
+    (assert (= 1 (length (cl-ag:llm-response-tool-calls resp))))
+    (assert (equal "a.lisp" (gethash "path" (cl-ag::tool-call-arguments (first (cl-ag:llm-response-tool-calls resp))))))
+    (assert (equal '("done") text-seen))
+    (assert (equal '("plan") thought-seen)))
+  ;; 6. Boilerplate line collapsing preserves errors while folding repetitive runs
+  (let* ((noisy (with-output-to-string (out)
+                  (format out "Starting build~%")
+                  (dotimes (i 12) (format out "Symlinking /home/u/.f~d -> /gnu/store/xxx-f~d... done~%" i i))
+                  (format out "ERROR: something real~%")))
+         (collapsed (cl-ag::collapse-boilerplate-lines noisy)))
+    (assert (search "Starting build" collapsed))
+    (assert (search "[12 repetitive lines omitted" collapsed))
+    (assert (search "ERROR: something real" collapsed))
+    (assert (< (length collapsed) (length noisy))))
+  ;; 7. Cache-friendly batch pruning of stale tool results
+  (let* ((big (make-string 50000 :initial-element #\x))
+         (msgs (list (list :role :user :content "u1")
+                     (list :role :tool-result :tool-call-id "t1" :ok t :content big)
+                     (list :role :tool-result :tool-call-id "t2" :ok t :content big)
+                     (list :role :tool-result :tool-call-id "t3" :ok t :content big)
+                     (list :role :user :content "u2")
+                     (list :role :assistant :content "a2")
+                     (list :role :tool-result :tool-call-id "t4" :ok t :content big)
+                     (list :role :assistant :content "a3"))))
+    ;; Below threshold (200KB): untouched
+    (multiple-value-bind (m0 c0) (cl-ag::prune-stale-tool-results msgs :keep-recent 4 :threshold-bytes 200000)
+      (assert (zerop c0))
+      (assert (eq m0 msgs)))
+    ;; Above threshold (120KB): prunes t1,t2,t3 (150KB), keeps trailing 4 (incl. t4) verbatim
+    (multiple-value-bind (m1 c1 bytes1) (cl-ag::prune-stale-tool-results msgs :keep-recent 4 :threshold-bytes 120000)
+      (assert (= 3 c1))
+      (assert (= 150000 bytes1))
+      (assert (search "[Pruned 50,000 bytes" (getf (nth 1 m1) :content)))
+      (assert (= 50000 (length (getf (nth 6 m1) :content)))))))
+
+(defun check-worker-exit-turn-survival (root)
+  "Verify sync-image-context and push-image-context survive an unexpected worker exit
+without aborting the active turn, and that worker-invoke-debugger-hook aborts background
+threads instead of terminating the whole SBCL process."
+  (let* ((sess (cl-ag:make-session :cwd root :model "gemini-4-neon"))
+         (msgs (list (list :role :user :content "hello")))
+         (dead-worker (make-instance 'cl-ag::worker-client
+                                     :cwd root
+                                     :request-fn (lambda (req)
+                                                   (declare (ignore req))
+                                                   (error 'cl-ag:cl-ag-error
+                                                          :format-control "Isolated SBCL worker exited unexpectedly."))))
+         (cl-ag::*worker-client* dead-worker))
+    (setf (cl-ag::session-image-context sess) '((:role :user :content "hello")))
+    ;; sync-image-context must return messages unchanged and clear cached image-context
+    (let ((res (cl-ag::sync-image-context sess msgs)))
+      (assert (equal res msgs))
+      (assert (null (cl-ag::session-image-context sess))))
+    ;; push-image-context must survive dead worker cleanly
+    (cl-ag::push-image-context sess msgs)
+    (assert (null (cl-ag::session-image-context sess))))
+  ;; Background thread debugger hook must abort only the crashing background thread
+  (let ((old-main cl-ag-worker::*main-thread*)
+        (old-prev cl-ag-worker::*previous-invoke-debugger-hook*)
+        (prev-called nil)
+        (old-hook sb-ext:*invoke-debugger-hook*))
+    (unwind-protect
+         (progn
+           (setf cl-ag-worker::*main-thread* sb-thread:*current-thread*
+                 cl-ag-worker::*previous-invoke-debugger-hook*
+                 (lambda (c m) (declare (ignore c m)) (setf prev-called t))
+                 sb-ext:*invoke-debugger-hook* #'cl-ag-worker::worker-invoke-debugger-hook)
+           (let ((th (bt:make-thread (lambda () (error "synthetic bg crash")) :name "test-bg-crash")))
+             (assert (eq :aborted (sb-thread:join-thread th :default :aborted)))
+             (assert (not prev-called))))
+      (setf cl-ag-worker::*main-thread* old-main
+            cl-ag-worker::*previous-invoke-debugger-hook* old-prev
+            sb-ext:*invoke-debugger-hook* old-hook))))
 
 (let ((old-models (sb-posix:getenv "CL_AG_MODELS_FILE"))
       (old-state (sb-posix:getenv "XDG_STATE_HOME"))
@@ -2826,7 +2966,8 @@ and tightened inline tool output caps."
            (check-acp-large-image root)
            (check-image-calls root)
            (check-controller-and-relay root)
-           (check-token-and-cache-quick-wins root)))
+           (check-token-and-cache-quick-wins root)
+           (check-worker-exit-turn-survival root)))
     (if old-models
         (sb-posix:setenv "CL_AG_MODELS_FILE" old-models 1)
         (sb-posix:unsetenv "CL_AG_MODELS_FILE"))

@@ -20,6 +20,34 @@
 (defvar *eval-threads* (make-hash-table)
   "Running evaluation threads by request id, interrupted on cancel or timeout.")
 
+(defvar *main-thread* nil
+  "Main NDJSON dispatch thread of the worker process.")
+
+(defvar *previous-invoke-debugger-hook* nil
+  "Previous SB-EXT:*INVOKE-DEBUGGER-HOOK* saved before installing WORKER-INVOKE-DEBUGGER-HOOK.")
+
+(defun worker-invoke-debugger-hook (condition me)
+  "Abort non-main background threads on unhandled errors instead of letting
+SB-DEBUG::DEBUGGER-DISABLED-HOOK exit the entire SBCL worker process.
+Preserves Sly's dynamic *DEBUGGER-HOOK* when attached."
+  (declare (ignore me))
+  (when (and (null *debugger-hook*)
+             *main-thread*
+             (not (eq sb-thread:*current-thread* *main-thread*)))
+    (ignore-errors
+      (format *error-output* "~&[cl-ag-worker] Unhandled error in background thread ~a: ~a~%"
+              (sb-thread:thread-name sb-thread:*current-thread*) condition)
+      (finish-output *error-output*))
+    (sb-thread:abort-thread))
+  (when *previous-invoke-debugger-hook*
+    (funcall *previous-invoke-debugger-hook* condition *previous-invoke-debugger-hook*)))
+
+(defun install-worker-debugger-hook ()
+  "Wrap SB-EXT:*INVOKE-DEBUGGER-HOOK* idempotently so background thread errors do not halt the worker."
+  (unless (eq sb-ext:*invoke-debugger-hook* #'worker-invoke-debugger-hook)
+    (setf *previous-invoke-debugger-hook* sb-ext:*invoke-debugger-hook*
+          sb-ext:*invoke-debugger-hook* #'worker-invoke-debugger-hook)))
+
 (defvar *source-directory* nil
   "Store directory of the cl-ag sources this image's code was built or last reloaded from, or
 NIL when unknown.")
@@ -159,10 +187,54 @@ streams incremental chunks to the controller."))
                path)
           (if stream (close stream) (posix:close fd)))))))
 
-(defun truncate-output (id text)
+(defun worker-boilerplate-line-p (line)
+  "Return T when LINE is purely repetitive mechanical build/log boilerplate safe to fold in runs."
+  (let ((s (string-left-trim '(#\Space #\Tab) line)))
+    (or (and (or (uiop:string-prefix-p "Symlinking /" s)
+                 (uiop:string-prefix-p "Removing /" s)
+                 (uiop:string-prefix-p "Skipping /" s))
+             (not (null (search "... done" s))))
+        (uiop:string-prefix-p "Removed /" s)
+        (uiop:string-prefix-p "; note:" s)
+        (not (null (search "BUFFER-POOL: Refreshing " s)))
+        (not (null (search "graph-db buffer-pool.lisp" s)))
+        (uiop:string-prefix-p "substitute:" s))))
+
+(defun worker-collapse-boilerplate (text &key (min-run 4))
+  "Collapse runs of >= MIN-RUN consecutive mechanical boilerplate lines in REPL stdout."
+  (if (or (not (stringp text)) (< (length text) 256))
+      text
+      (let ((lines (uiop:split-string text :separator '(#\Newline)))
+            (out nil)
+            (run nil)
+            (changed nil))
+        (flet ((flush-run ()
+                 (when run
+                   (let ((n (length run)))
+                     (if (>= n min-run)
+                         (let* ((first-line (car (last run)))
+                                (preview (if (> (length first-line) 72)
+                                             (subseq first-line 0 72)
+                                             first-line)))
+                           (setf changed t)
+                           (push (format nil "[~d repetitive lines omitted; first: ~a]" n preview) out))
+                         (dolist (l (nreverse run)) (push l out))))
+                   (setf run nil))))
+          (dolist (line lines)
+            (if (worker-boilerplate-line-p line)
+                (push line run)
+                (progn (flush-run) (push line out))))
+          (flush-run))
+        (if changed
+            (format nil "~{~a~^~%~}" (nreverse out))
+            text))))
+
+(defun truncate-output (id text &key collapse-boilerplate)
   "Limit TEXT by UTF-8 bytes and lines, retaining partial long lines and spilling the full text."
-  (let ((bytes 0) (lines 0) (end 0))
-    (loop for char across text
+  (let* ((raw (or text ""))
+         (source (if collapse-boilerplate (worker-collapse-boilerplate raw) raw))
+         (bytes 0) (lines 0) (end 0))
+    (loop for char across source
           for code = (char-code char)
           for width = (cond ((< code #x80) 1) ((< code #x800) 2)
                             ((< code #x10000) 3) (t 4))
@@ -171,9 +243,9 @@ streams incremental chunks to the controller."))
           do (incf bytes width)
              (incf end)
              (when (char= char #\Newline) (incf lines)))
-    (if (= end (length text))
-        (values text nil nil)
-        (values (subseq text 0 end) t (spill-full-output id text)))))
+    (if (= end (length source))
+        (values source nil nil)
+        (values (subseq source 0 end) t (spill-full-output id raw)))))
 
 (defun checked-tool-arguments (arguments fields)
   "Validate JSON ARGUMENTS against (NAME TYPE DEFAULT) FIELDS and return ordered values."
@@ -377,7 +449,8 @@ timeout and result lifecycle, and return the result frame."
       (when (and tool-call ok (not images))
         (setf text (or diff-text (first values-list) "")
               values-list nil))
-      (multiple-value-bind (output truncated full-path) (truncate-output id text)
+      (multiple-value-bind (output truncated full-path)
+          (truncate-output id text :collapse-boilerplate (not tool-call))
         (when (and tool-call diff-text)
           (setf diff-text output output ""))
         (make-json-object
@@ -605,6 +678,8 @@ session's context; one that fails is answered by a protocol-error frame with its
          (state-dir (second (member "--state-dir" args :test #'string=))))
     (when self-test-p
       (run-self-test))
+    (setf *main-thread* sb-thread:*current-thread*)
+    (install-worker-debugger-hook)
     (load-policy)
     ;; ~/.cache/common-lisp is read-only here, so ASDF alone compiles into STATE-DIR's cache.
     (uiop:call-image-restore-hook)

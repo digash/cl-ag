@@ -36,8 +36,12 @@
    (read-timeout :initarg :read-timeout :initform 180 :reader llm-read-timeout))
   (:documentation "OpenAI Responses API streaming backend for direct and gateway requests."))
 
-(defclass anthropic-messages-llm (base-llm) ()
-  (:documentation "Direct Anthropic Messages API backend."))
+(defclass anthropic-messages-llm (base-llm)
+  ((base-url :initarg :base-url :initform nil :reader llm-base-url)
+   (key-variable :initarg :key-variable :initform "ANTHROPIC_API_KEY" :reader llm-key-variable)
+   (reasoning-effort :initarg :reasoning-effort :initform nil :accessor llm-reasoning-effort)
+   (read-timeout :initarg :read-timeout :initform 180 :reader llm-read-timeout))
+  (:documentation "Anthropic Messages API streaming backend (direct Anthropic or GPA /v1/messages) with ephemeral prompt caching."))
 
 (defun provider-key-variable (provider)
   "Return the credential variable for PROVIDER."
@@ -483,33 +487,52 @@ status, returned or signalled by Dexador, is reported by RESPONSES-ERROR-MESSAGE
                                                              "data" (getf image :data)))))))
 
 (defun anthropic-message (message)
-  "Encode one conversation MESSAGE, preserving tool IDs across replies."
+  "Encode one conversation MESSAGE, preserving tool IDs across replies and avoiding empty content arrays."
   (let* ((role (getf message :role))
          (blocks (anthropic-content message))
          (content
            (ecase role
-             ((:user :summary) blocks)
+             ((:user :summary) (or blocks (list (json-object "type" "text" "text" " "))))
              (:assistant
-              (append blocks
-                      (loop for call in (getf message :tool-calls)
-                            collect (json-object "type" "tool_use" "id" (tool-call-id call)
-                                                 "name" (tool-call-name call)
-                                                 "input" (tool-call-arguments call)))))
+              (or (append blocks
+                          (loop for call in (getf message :tool-calls)
+                                collect (json-object "type" "tool_use" "id" (tool-call-id call)
+                                                     "name" (tool-call-name call)
+                                                     "input" (tool-call-arguments call))))
+                  (list (json-object "type" "text" "text" " "))))
              (:tool-result
               (list (json-object "type" "tool_result" "tool_use_id" (getf message :tool-call-id)
-                                 "content" (coerce blocks 'vector)))))))
+                                 "content" (coerce (or blocks (list (json-object "type" "text" "text" " ")))
+                                                   'vector)))))))
     (json-object "role" (if (eq role :assistant) "assistant" "user")
                  "content" (coerce content 'vector))))
+
+(defun anthropic-messages-sequence (messages)
+  "Encode MESSAGES for Anthropic Messages API, coalescing consecutive same-role messages
+(e.g. parallel :tool-result batches) into a single turn as required by Anthropic's alternating-role rule."
+  (let ((merged nil))
+    (dolist (msg messages)
+      (let* ((enc (anthropic-message msg))
+             (role (gethash "role" enc))
+             (blocks (coerce (gethash "content" enc) 'list)))
+        (if (and merged (equal role (gethash "role" (first merged))))
+            (let* ((prev (first merged))
+                   (prev-blocks (coerce (gethash "content" prev) 'list)))
+              (setf (gethash "content" prev) (coerce (append prev-blocks blocks) 'vector)))
+            (push enc merged))))
+    (coerce (nreverse merged) 'vector)))
 
 (defun anthropic-cache-control ()
   "Return an Anthropic ephemeral prompt-cache breakpoint marker."
   (json-object "type" "ephemeral"))
 
-(defun build-anthropic-payload (model messages &key system tools (max-tokens 8192))
+(defun build-anthropic-payload (model messages &key system tools (max-tokens 16384) (stream nil))
   "Construct an Anthropic Messages API request payload with ephemeral prompt-cache breakpoints
 on the system prompt, last tool definition, and trailing non-assistant message."
-  (let* ((msg-vec (map 'vector #'anthropic-message messages))
+  (let* ((msg-vec (anthropic-messages-sequence messages))
          (payload (json-object "model" model "max_tokens" max-tokens "messages" msg-vec)))
+    (when stream
+      (setf (gethash "stream" payload) t))
     (when (and (stringp system) (plusp (length system)))
       (setf (gethash "system" payload)
             (vector (json-object "type" "text" "text" system
@@ -544,6 +567,10 @@ accounting for cache_read_input_tokens and cache_creation_input_tokens."
                  (loop for block across blocks
                        when (equal (gethash "type" block) "text")
                          do (write-string (gethash "text" block) out))))
+         (reasoning (with-output-to-string (out)
+                      (loop for block across blocks
+                            when (equal (gethash "type" block) "thinking")
+                              do (write-string (or (gethash "thinking" block) "") out))))
          (uncached-in (or (json-get response "usage" "input_tokens") 0))
          (cache-write (or (json-get response "usage" "cache_creation_input_tokens") 0))
          (cache-read (or (json-get response "usage" "cache_read_input_tokens") 0))
@@ -552,6 +579,7 @@ accounting for cache_read_input_tokens and cache_creation_input_tokens."
       (error 'cl-ag-error :format-control "Anthropic response reached the output token limit."))
     (make-llm-response
      :text text
+     :reasoning reasoning
      :input-tokens total-in
      :cached-tokens cache-read
      :output-tokens (or (json-get response "usage" "output_tokens") 0)
@@ -562,25 +590,191 @@ accounting for cache_read_input_tokens and cache_creation_input_tokens."
                                   :arguments (gethash "input" block)
                                   :arguments-json (json:stringify (gethash "input" block)))))))
 
+(defun parse-anthropic-sse-stream (stream &key on-text-delta on-thought-delta)
+  "Consume an Anthropic Messages API SSE STREAM and return an LLM-RESPONSE struct."
+  (let ((text-out (make-string-output-stream))
+        (reason-out (make-string-output-stream))
+        (calls-by-idx (make-hash-table :test #'eql))
+        (call-order nil)
+        (uncached-in 0)
+        (cache-write 0)
+        (cache-read 0)
+        (output-tokens 0)
+        (stop-reason nil))
+    (read-sse-events
+     stream
+     (lambda (event-kind raw-data)
+       (let* ((data (handler-case (json:parse raw-data) (error () nil)))
+              (type (or (and (hash-table-p data) (gethash "type" data)) event-kind)))
+         (when (hash-table-p data)
+           (cond
+             ((string= type "message_start")
+              (let ((u (json-get data "message" "usage")))
+                (when (hash-table-p u)
+                  (setf uncached-in (or (gethash "input_tokens" u) uncached-in)
+                        cache-write (or (gethash "cache_creation_input_tokens" u) cache-write)
+                        cache-read (or (gethash "cache_read_input_tokens" u) cache-read)
+                        output-tokens (or (gethash "output_tokens" u) output-tokens)))))
+             ((string= type "content_block_start")
+              (let ((idx (gethash "index" data))
+                    (blk (gethash "content_block" data)))
+                (when (and (integerp idx) (hash-table-p blk))
+                  (cond
+                    ((equal (gethash "type" blk) "tool_use")
+                     (setf (gethash idx calls-by-idx)
+                           (list :id (or (gethash "id" blk) "")
+                                 :name (or (gethash "name" blk) "")
+                                 :args-stream (make-string-output-stream)
+                                 :initial-input (gethash "input" blk)))
+                     (push idx call-order))
+                    ((and (equal (gethash "type" blk) "text")
+                          (stringp (gethash "text" blk))
+                          (plusp (length (gethash "text" blk))))
+                     (let ((s (gethash "text" blk)))
+                       (write-string s text-out)
+                       (when on-text-delta (funcall on-text-delta s))))))))
+             ((string= type "content_block_delta")
+              (let ((idx (gethash "index" data))
+                    (delta (gethash "delta" data)))
+                (when (hash-table-p delta)
+                  (let ((dtype (gethash "type" delta)))
+                    (cond
+                      ((equal dtype "text_delta")
+                       (let ((s (or (gethash "text" delta) "")))
+                         (when (plusp (length s))
+                           (write-string s text-out)
+                           (when on-text-delta (funcall on-text-delta s)))))
+                      ((equal dtype "thinking_delta")
+                       (let ((s (or (gethash "thinking" delta) "")))
+                         (when (plusp (length s))
+                           (write-string s reason-out)
+                           (when on-thought-delta (funcall on-thought-delta s)))))
+                      ((equal dtype "input_json_delta")
+                       (let ((entry (and (integerp idx) (gethash idx calls-by-idx)))
+                             (part (or (gethash "partial_json" delta) "")))
+                         (when (and entry (plusp (length part)))
+                           (write-string part (getf entry :args-stream))))))))))
+             ((string= type "message_delta")
+              (let ((delta (gethash "delta" data))
+                    (u (gethash "usage" data)))
+                (when (hash-table-p delta)
+                  (let ((sr (gethash "stop_reason" delta)))
+                    (when (stringp sr) (setf stop-reason sr))))
+                (when (hash-table-p u)
+                  (when (integerp (gethash "output_tokens" u))
+                    (setf output-tokens (gethash "output_tokens" u)))
+                  (when (integerp (gethash "input_tokens" u))
+                    (setf uncached-in (gethash "input_tokens" u)))
+                  (when (integerp (gethash "cache_creation_input_tokens" u))
+                    (setf cache-write (gethash "cache_creation_input_tokens" u)))
+                  (when (integerp (gethash "cache_read_input_tokens" u))
+                    (setf cache-read (gethash "cache_read_input_tokens" u))))))
+             ((string= type "error")
+              (error 'cl-ag-error
+                     :format-control "Anthropic stream error: ~a"
+                     :format-arguments (list (or (json-get data "error" "message") raw-data))))))))
+     :cancel-check #'cancelled-p)
+    (when (equal stop-reason "max_tokens")
+      (error 'cl-ag-error :format-control "Anthropic response reached the output token limit."))
+    (let ((calls
+            (loop for idx in (nreverse call-order)
+                  for entry = (gethash idx calls-by-idx)
+                  for streamed = (get-output-stream-string (getf entry :args-stream))
+                  for raw-args = (cond
+                                   ((plusp (length streamed)) streamed)
+                                   ((hash-table-p (getf entry :initial-input))
+                                    (json:stringify (getf entry :initial-input)))
+                                   (t "{}"))
+                  collect (make-tool-call-item
+                           :id (getf entry :id)
+                           :name (getf entry :name)
+                           :arguments-json raw-args
+                           :arguments (parse-tool-arguments-safe raw-args)))))
+      (make-llm-response
+       :text (get-output-stream-string text-out)
+       :reasoning (get-output-stream-string reason-out)
+       :tool-calls calls
+       :input-tokens (+ uncached-in cache-write cache-read)
+       :cached-tokens cache-read
+       :output-tokens output-tokens))))
+
+(defun anthropic-auth-headers (backend)
+  "Return (VALUES BEARER-TOKEN EXTRA-HEADERS) for BACKEND (direct Anthropic or GPA gateway)."
+  (let* ((key-var (or (llm-key-variable backend) "ANTHROPIC_API_KEY"))
+         (direct-p (string= key-var "ANTHROPIC_API_KEY")))
+    (if direct-p
+        (let* ((api-key (uiop:getenvp "ANTHROPIC_API_KEY"))
+               (token (unless api-key (claude-oauth-token))))
+          (values token
+                  (list (cons "anthropic-version" "2023-06-01")
+                        (if token
+                            (cons "anthropic-beta" "oauth-2025-04-20")
+                            (cons "x-api-key" (or api-key (required-api-key "ANTHROPIC_API_KEY")))))))
+        ;; Gateway (e.g. GPA /v1/messages): authenticate via Bearer $GPA_API_KEY
+        (values (required-api-key key-var)
+                (list (cons "anthropic-version" "2023-06-01"))))))
+
 (defmethod llm-complete ((backend anthropic-messages-llm) messages
                          &key system tools on-text-delta on-thought-delta)
-  "Request an Anthropic completion with ephemeral prompt caching and return text, tool calls and usage.
-Prefer ANTHROPIC_API_KEY, then claudeAiOauth.accessToken read afresh from
-~/.claude/.credentials.json, then the API key from pass."
-  (declare (ignore on-thought-delta))
-  (let* ((api-key (uiop:getenvp "ANTHROPIC_API_KEY"))
-         (token (unless api-key (claude-oauth-token)))
-         (payload (build-anthropic-payload (llm-model backend) messages :system system :tools tools)))
-    (multiple-value-bind (body status)
-        (http-post-json (concatenate 'string (provider-base-url "anthropic") "/messages")
-                        payload :bearer-token token
-                        :headers (list (cons "anthropic-version" "2023-06-01")
-                                       (if token
-                                           (cons "anthropic-beta" "oauth-2025-04-20")
-                                           (cons "x-api-key" (or api-key (required-api-key "ANTHROPIC_API_KEY"))))))
-      (unless (= status 200)
-        (error 'cl-ag-error :format-control "Anthropic HTTP ~d" :format-arguments (list status)))
-      (let ((resp (parse-anthropic-response (json:parse body))))
-        (when (and on-text-delta (plusp (length (llm-response-text resp))))
-          (funcall on-text-delta (llm-response-text resp)))
-        resp))))
+  "Request an Anthropic completion with ephemeral prompt caching, streaming SSE, retries, and cancel support.
+Supports both direct Anthropic (API key / OAuth) and gateway /v1/messages endpoints (e.g. GPA)."
+  (let* ((base (string-right-trim "/" (or (llm-base-url backend) (provider-base-url "anthropic"))))
+         (url (format nil "~a/messages" base))
+         (stream-p (null *http-request-fn*))
+         (payload (build-anthropic-payload (llm-model backend) messages
+                                           :system system :tools tools :stream stream-p))
+         (attempts (1+ (llm-max-retries backend))))
+    (multiple-value-bind (bearer headers) (anthropic-auth-headers backend)
+      (loop for attempt from 1 to attempts
+            do (when (cancelled-p)
+                 (error 'agent-aborted :format-control "LLM request cancelled."))
+               (let* ((emitted-delta-p nil)
+                      (wrapped-text (when on-text-delta
+                                      (lambda (delta)
+                                        (when (and (stringp delta) (plusp (length delta)))
+                                          (setf emitted-delta-p t))
+                                        (funcall on-text-delta delta))))
+                      (wrapped-thought (when on-thought-delta
+                                         (lambda (delta)
+                                           (when (and (stringp delta) (plusp (length delta)))
+                                             (setf emitted-delta-p t))
+                                           (funcall on-thought-delta delta)))))
+                 (handler-case
+                     (multiple-value-bind (body-or-stream status)
+                         (handler-bind ((dex:http-request-failed #'dex:ignore-and-continue))
+                           (http-post-json url payload
+                                           :bearer-token bearer
+                                           :headers headers
+                                           :want-stream stream-p
+                                           :read-timeout (llm-read-timeout backend)))
+                       (when (and (integerp status) (>= status 400))
+                         (let* ((raw-err (read-error-body body-or-stream))
+                                (err-msg (handler-case
+                                             (let ((j (and (stringp raw-err) (json:parse raw-err))))
+                                               (and (hash-table-p j) (json-get j "error" "message")))
+                                           (error () nil))))
+                           (if (and (< attempt attempts) (or (= status 429) (>= status 500)))
+                               (sleep (* 0.5 attempt))
+                               (error 'cl-ag-error
+                                      :format-control "Anthropic HTTP ~d~@[: ~a~]"
+                                      :format-arguments (list status (when (and (stringp err-msg)
+                                                                                (plusp (length err-msg)))
+                                                                       err-msg))))))
+                       (when (or (null status) (< status 400))
+                         (return
+                           (if (streamp body-or-stream)
+                               (unwind-protect
+                                    (parse-anthropic-sse-stream body-or-stream
+                                                                :on-text-delta wrapped-text
+                                                                :on-thought-delta wrapped-thought)
+                                 (ignore-errors (close body-or-stream)))
+                               (let ((resp (parse-anthropic-response (json:parse body-or-stream))))
+                                 (when (and wrapped-text (plusp (length (llm-response-text resp))))
+                                   (funcall wrapped-text (llm-response-text resp)))
+                                 resp)))))
+                   (agent-aborted (c) (error c))
+                   (cl-ag-error (c) (error c))
+                   (error (c)
+                     (if (and (< attempt attempts) (not emitted-delta-p))
+                         (sleep (* 0.5 attempt))
+                         (error c)))))))))
