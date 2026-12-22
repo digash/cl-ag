@@ -229,23 +229,60 @@ streams incremental chunks to the controller."))
             (format nil "~{~a~^~%~}" (nreverse out))
             text))))
 
-(defun truncate-output (id text &key collapse-boilerplate)
-  "Limit TEXT by UTF-8 bytes and lines, retaining partial long lines and spilling the full text."
-  (let* ((raw (or text ""))
-         (source (if collapse-boilerplate (worker-collapse-boilerplate raw) raw))
-         (bytes 0) (lines 0) (end 0))
+(defun utf8-measure-and-slice (source max-bytes max-lines)
+  "Return (VALUES PREFIX TRUNCATED-P USED-BYTES USED-LINES) for SOURCE capped at MAX-BYTES and MAX-LINES."
+  (let ((bytes 0) (lines 0) (end 0))
     (loop for char across source
           for code = (char-code char)
           for width = (cond ((< code #x80) 1) ((< code #x800) 2)
                             ((< code #x10000) 3) (t 4))
-          while (and (<= (+ bytes width) *max-output-bytes*)
-                     (< lines *max-output-lines*))
+          while (and (<= (+ bytes width) max-bytes)
+                     (< lines max-lines))
           do (incf bytes width)
              (incf end)
              (when (char= char #\Newline) (incf lines)))
     (if (= end (length source))
-        (values source nil nil)
-        (values (subseq source 0 end) t (spill-full-output id raw)))))
+        (values source nil bytes lines)
+        (values (subseq source 0 end) t bytes lines))))
+
+(defun truncate-output (id text &key collapse-boilerplate)
+  "Limit TEXT by UTF-8 bytes and lines, retaining partial long lines and spilling the full text."
+  (let* ((raw (or text ""))
+         (source (if collapse-boilerplate (worker-collapse-boilerplate raw) raw)))
+    (multiple-value-bind (prefix truncated-p)
+        (utf8-measure-and-slice source *max-output-bytes* *max-output-lines*)
+      (if (not truncated-p)
+          (values prefix nil nil)
+          (values prefix t (spill-full-output id raw))))))
+
+(defun truncate-formatted-values (formatted-values max-bytes max-lines &key leading-newline-p)
+  "Truncate list of rendered value strings FORMATTED-VALUES to fit MAX-BYTES and MAX-LINES,
+accounting for the `=> ` prefix and newlines used by FORMAT-WORKER-FRAME.
+Returns (VALUES KEPT-VALUES TRUNCATED-P)."
+  (let ((rem-bytes max-bytes)
+        (rem-lines max-lines)
+        (kept nil)
+        (truncated nil)
+        (first-p t))
+    (dolist (val formatted-values)
+      (let ((overhead-bytes (+ 3 (if (and first-p (not leading-newline-p)) 0 1)))
+            (overhead-lines (if (and first-p (not leading-newline-p)) 0 1)))
+        (when (or (< rem-bytes overhead-bytes) (< rem-lines overhead-lines))
+          (setf truncated t)
+          (return))
+        (decf rem-bytes overhead-bytes)
+        (decf rem-lines overhead-lines)
+        (setf first-p nil)
+        (multiple-value-bind (prefix val-trunc used-bytes used-lines)
+            (utf8-measure-and-slice val rem-bytes rem-lines)
+          (when (or (not val-trunc) (plusp (length prefix)))
+            (push prefix kept))
+          (decf rem-bytes used-bytes)
+          (decf rem-lines used-lines)
+          (when val-trunc
+            (setf truncated t)
+            (return)))))
+    (values (nreverse kept) truncated)))
 
 (defun checked-tool-arguments (arguments fields)
   "Validate JSON ARGUMENTS against (NAME TYPE DEFAULT) FIELDS and return ordered values."
@@ -445,30 +482,53 @@ timeout and result lifecycle, and return the result frame."
                      images))
               ((diff-plist-p val)
                (setf diff-text (getf val :diff))))))
-    (let ((text (get-output-stream-string (stream-buffer capture))))
+    (let* ((text (get-output-stream-string (stream-buffer capture)))
+           (formatted-values (unless (and tool-call ok (not images))
+                               (mapcar #'format-result-value values-list))))
       (when (and tool-call ok (not images))
         (setf text (or diff-text (first values-list) "")
               values-list nil))
-      (multiple-value-bind (output truncated full-path)
-          (truncate-output id text :collapse-boilerplate (not tool-call))
-        (when (and tool-call diff-text)
-          (setf diff-text output output ""))
-        (make-json-object
-          "type" "result"
-          "id" id
-          "oldText" (or (getf change :old-text) 'null)
-          "newText" (or (getf change :new-text) 'null)
-          "ok" (if ok t nil)
-          "output" output
-          "values" (coerce (mapcar #'format-result-value values-list) 'vector)
-          "images" (coerce (nreverse images) 'vector)
-          "diff" (or diff-text "")
-          "error" (or error-text "")
-          "backtrace" (or backtrace-text "")
-          "truncated" (if truncated t nil)
-          "fullOutputPath" (or full-path "")
-          "package" (package-name (or *repl-package* (find-package '#:cl-ag-user)))
-          "cwd" (cwd))))))
+      (let* ((raw (or text ""))
+             (source (if (not tool-call) (worker-collapse-boilerplate raw) raw)))
+        (multiple-value-bind (output out-truncated used-bytes used-lines)
+            (utf8-measure-and-slice source *max-output-bytes* *max-output-lines*)
+          (multiple-value-bind (kept-values val-truncated)
+              (if formatted-values
+                  (truncate-formatted-values formatted-values
+                                             (max 0 (- *max-output-bytes* used-bytes))
+                                             (max 0 (- *max-output-lines* used-lines))
+                                             :leading-newline-p (plusp (length output)))
+                  (values nil nil))
+            (let* ((truncated (or out-truncated val-truncated))
+                   (full-path
+                     (when truncated
+                       (spill-full-output
+                        id
+                        (if formatted-values
+                            (with-output-to-string (out)
+                              (when (plusp (length raw))
+                                (write-string (string-right-trim '(#\Newline) raw) out)
+                                (terpri out))
+                              (format out "=> ~{~a~^~%=> ~}" formatted-values))
+                            raw)))))
+              (when (and tool-call diff-text)
+                (setf diff-text output output ""))
+              (make-json-object
+                "type" "result"
+                "id" id
+                "oldText" (or (getf change :old-text) 'null)
+                "newText" (or (getf change :new-text) 'null)
+                "ok" (if ok t nil)
+                "output" output
+                "values" (coerce kept-values 'vector)
+                "images" (coerce (nreverse images) 'vector)
+                "diff" (or diff-text "")
+                "error" (or error-text "")
+                "backtrace" (or backtrace-text "")
+                "truncated" (if truncated t nil)
+                "fullOutputPath" (or full-path "")
+                "package" (package-name (or *repl-package* (find-package '#:cl-ag-user)))
+                "cwd" (cwd)))))))))
 
 (defun interrupt-eval (target)
   "Interrupt the evaluation started by request TARGET without stopping the image."

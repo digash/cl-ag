@@ -661,9 +661,8 @@ OpenAI Responses API input_tokens includes cached_tokens, so cached reads are bi
 
 (defun session-context-used-tokens (session)
   "Return the best available current context token count for SESSION."
-  (if (plusp (session-last-input-tokens session))
-      (session-last-input-tokens session)
-      (estimate-messages-tokens (session-messages session))))
+  (max (session-last-input-tokens session)
+       (estimate-messages-tokens (session-messages session))))
 
 (defun format-session-usage (session)
   "Format a readable usage report for SESSION covering context window and cumulative tokens."

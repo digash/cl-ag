@@ -2989,6 +2989,80 @@ threads instead of terminating the whole SBCL process."
             cl-ag-worker::*previous-invoke-debugger-hook* old-prev
             sb-ext:*invoke-debugger-hook* old-hook))))
 
+(defun check-oversized-eval-and-400-diagnostics (root)
+  "Verify worker eval return values are bounded and spilled, controller formatting enforces
+inline caps, session-context-used-tokens accounts for newly added oversized messages, and
+responses-error-message surfaces safe GPA/Gemini 400 error details without leaking secrets."
+  ;; 1. Worker eval return value exceeding *max-output-bytes* is truncated and spilled
+  (let* ((tmp-dir (format nil "~a/worker-spill" (string-right-trim "/" (namestring root))))
+         (old-tmp (sb-posix:getenv "TMPDIR")))
+    (ensure-directories-exist (format nil "~a/" tmp-dir))
+    (unwind-protect
+         (progn
+           (sb-posix:setenv "TMPDIR" tmp-dir 1)
+           (let* ((frame (cl-ag-worker::eval-request
+                          9001 "(make-string 100000 :initial-element #\\z)" 10))
+                  (vals (coerce (gethash "values" frame) 'list))
+                  (spill (gethash "fullOutputPath" frame)))
+             (assert (gethash "ok" frame))
+             (assert (gethash "truncated" frame))
+             (assert (plusp (length spill)))
+             (assert (probe-file spill))
+             (assert (< (length (first vals)) 30000))
+             (assert (> (length (uiop:read-file-string spill)) 90000))
+             (multiple-value-bind (rendered ok)
+                 (cl-ag::format-worker-frame frame)
+               (assert ok)
+               (assert (< (length rendered) (+ cl-ag::*max-inline-bytes* 1024)))
+               (assert (search spill rendered)))))
+      (if old-tmp
+          (sb-posix:setenv "TMPDIR" old-tmp 1)
+          (sb-posix:unsetenv "TMPDIR"))))
+  ;; 2. Controller format-worker-frame caps an un-truncated oversized frame as defense-in-depth
+  (let* ((raw-frame (cl-ag:json-object
+                     "ok" t
+                     "output" ""
+                     "values" (vector (make-string 80000 :initial-element #\q))
+                     "images" #()
+                     "diff" ""
+                     "error" ""
+                     "backtrace" ""
+                     "truncated" nil
+                     "fullOutputPath" "")))
+    (multiple-value-bind (rendered ok)
+        (cl-ag::format-worker-frame raw-frame)
+      (assert ok)
+      (assert (< (length rendered) (+ cl-ag::*max-inline-bytes* 512)))
+      (assert (search "[Output truncated; full output saved to" rendered))))
+  ;; 3. session-context-used-tokens tracks message estimate when larger than last-input-tokens
+  (let* ((sess (cl-ag:make-session :cwd (namestring root) :model "gemini-4-hydrogen")))
+    (setf (cl-ag::session-last-input-tokens sess) 113000
+          (cl-ag::session-messages sess)
+          (list (list :role :user :content "hi")
+                (list :role :tool-result :tool-call-id "c1"
+                      :content (make-string 2000000 :initial-element #\a))))
+    (assert (>= (cl-ag::session-context-used-tokens sess) 500000)))
+  ;; 4. responses-error-message surfaces safe status/detail without echoing secrets
+  (let* ((secret "secret-token-should-never-appear")
+         (payload-body (json:stringify
+                        (cl-ag:json-object
+                         "error" (cl-ag:json-object
+                                  "code" 400
+                                  "status" "INVALID_ARGUMENT"
+                                  "message" (format nil "Request payload size exceeds the limit. ~a" secret)))))
+         (token-body (json:stringify
+                      (cl-ag:json-object
+                       "error" (cl-ag:json-object
+                                "code" 400
+                                "message" (format nil "The input token count exceeds the maximum number of tokens. ~a" secret)))))
+         (m1 (cl-ag::responses-error-message 400 "gemini-4-hydrogen" payload-body))
+         (m2 (cl-ag::responses-error-message 400 "gemini-4-hydrogen" token-body)))
+    (assert (search "INVALID_ARGUMENT" m1))
+    (assert (search "request payload too large" m1))
+    (assert (not (search secret m1)))
+    (assert (search "context or token limit exceeded" m2))
+    (assert (not (search secret m2)))))
+
 (let ((old-models (sb-posix:getenv "CL_AG_MODELS_FILE"))
       (old-state (sb-posix:getenv "XDG_STATE_HOME"))
       (repo-models (namestring (merge-pathnames "models.json" *load-truename*))))
@@ -3027,7 +3101,8 @@ threads instead of terminating the whole SBCL process."
            (check-image-calls root)
            (check-controller-and-relay root)
            (check-token-and-cache-quick-wins root)
-           (check-worker-exit-turn-survival root)))
+           (check-worker-exit-turn-survival root)
+           (check-oversized-eval-and-400-diagnostics root)))
     (if old-models
         (sb-posix:setenv "CL_AG_MODELS_FILE" old-models 1)
         (sb-posix:unsetenv "CL_AG_MODELS_FILE"))

@@ -385,22 +385,38 @@ else NIL."
       (and (stringp body) (<= (length body) 65536) body)))
 
 (defun responses-error-message (status model body)
-  "Describe a failed Responses request by STATUS, MODEL and the error code, type and parameter
-path in error BODY text, adding the limits of a too-long string. Never repeat BODY itself, which
-can quote the request."
+  "Describe a failed Responses request by STATUS, MODEL and the error code, status/type and
+parameter path in error BODY text, adding safe size/limit details. Never repeat BODY itself,
+which can quote the request."
   (flet ((safe (value)
            "Return VALUE when it is a short identifier or parameter path, else NIL."
            (and (stringp value) (cl-ppcre:scan "^[A-Za-z0-9_.\\[\\]-]{1,128}$" value) value)))
     (let* ((data (and body (ignore-errors (json:parse body))))
-           (code (safe (json-get data "error" "code")))
+           (raw-code (json-get data "error" "code"))
+           (code (or (safe raw-code)
+                     (and (integerp raw-code) (/= raw-code status) (princ-to-string raw-code))))
+           (err-status (safe (json-get data "error" "status")))
+           (err-type (safe (json-get data "error" "type")))
            (message (json-get data "error" "message"))
            (lengths (and (equal code "string_above_max_length") (stringp message)
                          (cl-ppcre:register-groups-bind (allowed actual)
                              ("maximum length (\\d+), but got a string with length (\\d+)" message)
-                           (list allowed actual)))))
-      (format nil "Responses HTTP ~d from ~a~@[: ~a~]~@[ at ~a~]~@[ (maximum length ~a, got ~a)~]."
-              status model (or code (safe (json-get data "error" "type")))
-              (safe (json-get data "error" "param")) (first lengths) (second lengths)))))
+                           (list allowed actual))))
+           (detail
+             (cond
+               (lengths nil)
+               ((and (stringp message)
+                     (cl-ppcre:scan "(?i)(?:payload|request|entity).*(?:too large|exceeds.*limit|size limit)" message))
+                "request payload too large")
+               ((and (stringp message)
+                     (cl-ppcre:scan "(?i)(?:token|context).*(?:exceed|maximum|limit)|exceeds the maximum number of tokens" message))
+                "context or token limit exceeded")
+               (t nil))))
+      (format nil "Responses HTTP ~d from ~a~@[: ~a~]~@[ at ~a~]~@[ (maximum length ~a)~]~@[ (~a)~]."
+              status model (or code err-status err-type)
+              (safe (json-get data "error" "param"))
+              (when lengths (format nil "~a, got ~a" (first lengths) (second lengths)))
+              detail))))
 
 (defmethod llm-complete ((backend responses-llm) messages
                          &key system tools on-text-delta on-thought-delta)

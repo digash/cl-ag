@@ -588,8 +588,22 @@ CHANGE is the plist (:OLD-TEXT :NEW-TEXT) a write or edit tool reported, or NIL.
     (let ((images (when (vectorp images-vec)
                     (loop for img across images-vec
                           collect (list :mime-type (gethash "mimeType" img)
-                                        :data (gethash "data" img))))))
-      (values (format nil "~{~a~^~%~}" (nreverse parts)) ok images diff
+                                        :data (gethash "data" img)))))
+          (rendered (format nil "~{~a~^~%~}" (nreverse parts))))
+      (multiple-value-bind (inline extra-trunc extra-spill)
+          (truncate-utf8-with-spill "cl-ag-lisp" rendered
+                                    :max-bytes (if (and truncated (plusp (length spill)))
+                                                   (+ *max-inline-bytes* 512)
+                                                   *max-inline-bytes*)
+                                    :max-lines (if (and truncated (plusp (length spill)))
+                                                   (+ *max-inline-lines* 5)
+                                                   *max-inline-lines*)
+                                    :collapse-boilerplate nil)
+        (when extra-trunc
+          (setf rendered (if extra-spill
+                             (format nil "~a~%[Output truncated; full output saved to ~a]" inline extra-spill)
+                             inline))))
+      (values rendered ok images diff
               (let ((new (gethash "newText" frame))
                     (old (gethash "oldText" frame)))
                 (when (stringp new)
