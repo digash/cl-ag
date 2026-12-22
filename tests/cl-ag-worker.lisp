@@ -466,12 +466,17 @@ that a dump which cannot be saved is reported before the image exits."
            (assert (= 1 (uiop:wait-process proc))))
       (ignore-errors (uiop:terminate-process proc))))
   (let* ((state (namestring (ensure-directories-exist (merge-pathnames "state/" root))))
+         (corpus (namestring (ensure-directories-exist (merge-pathnames "corpus/" root))))
          (port-file (merge-pathnames "slynk-port" state))
          (dump (format nil "~aimage.dump" state))
          (proc (start-worker binary root "--state-dir" state)))
+    (dotimes (i 20)
+      (write-text (format nil "~af~2,'0d.txt" corpus i) (format nil "needle-~d~%" i)))
     (unwind-protect
          (progn
            (assert (string= "ready" (gethash "type" (read-json proc))))
+           ;; Start the lparallel worker kernel before dumping; SAVE-IMAGE must end it cleanly.
+           (assert (gethash "ok" (eval-code proc 11 (format nil "(cl-ag-fs:grep \"needle-19\" ~s)" corpus))))
            (assert (gethash "ok" (eval-code proc 1 "(defparameter *kept* 41) (in-package :cl-user) (values 7 8)")))
            (send-json proc '(("id" . 2) ("op" . "set-context") ("session" . "s1")
                              ("context" . "((:ROLE :USER :CONTENT \"kept\"))")))
@@ -483,6 +488,7 @@ that a dump which cannot be saved is reported before the image exits."
            (assert (probe-file dump)))
       (ignore-errors (uiop:terminate-process proc))))
   (let* ((state (namestring (merge-pathnames "state/" root)))
+         (corpus (namestring (merge-pathnames "corpus/" root)))
          (proc (start-worker (format nil "~aimage.dump" state) root "--state-dir" state)))
     (unwind-protect
          (progn
@@ -491,6 +497,9 @@ that a dump which cannot be saved is reported before the image exits."
              (assert (string= "COMMON-LISP-USER" (gethash "package" ready))))
            (assert (equal '("(41 7 (7 8))")
                           (gethash "values" (eval-code proc 1 "(list cl-ag-user::*kept* * /)"))))
+           (let ((res (eval-code proc 11 (format nil "(cl-ag-fs:grep \"needle-19\" ~s)" corpus))))
+             (assert (gethash "ok" res))
+             (assert (search "f19.txt:1:needle-19" (first (gethash "values" res)))))
            (send-json proc '(("id" . 2) ("op" . "get-context") ("session" . "s1")))
            (assert (search "kept" (gethash "context" (read-frame-of-type proc "context"))))
            (let ((port (parse-integer (uiop:read-file-string (merge-pathnames "slynk-port" state)))))

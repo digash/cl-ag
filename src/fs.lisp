@@ -397,6 +397,13 @@ Accepts :all and :long keyword arguments."
       (unless lp:*kernel*
         (setf lp:*kernel* (lp:make-kernel (max 2 (min 8 (cpu-count))) :name "cl-ag-lparallel-worker"))))))
 
+(defun stop-lparallel-kernel ()
+  "Stop the lparallel worker kernel and clear LP:*KERNEL* so it is lazily recreated later."
+  (bordeaux-threads:with-lock-held (*lparallel-lock*)
+    (when lp:*kernel*
+      (ignore-errors (lp:end-kernel :wait t))
+      (setf lp:*kernel* nil))))
+
 (defun scan-file-lines (full display scanner context max-matches)
   "Scan text file FULL in one open() with compiled SCANNER, skipping files with a NUL byte in the first 8 KB."
   (handler-case
