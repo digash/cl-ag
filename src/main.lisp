@@ -289,10 +289,20 @@ could not be opened."
          (format t "cl-ag KB service (VivaceGraph + S-expr socket) listening on ~a (domain=~a, store=~a~@[, peer=~(~a~)~]~@[:~d~])~%"
                  sock (kb:service-domain kb) store peer-role (when peer-role repl-port))
          (finish-output)
-         (unwind-protect
-              (when (kb:service-server-thread kb)
-                (bt:join-thread (kb:service-server-thread kb)))
-           (kb:close-service kb)))
+         (let ((stop-requested nil)
+               (srv-thread (kb:service-server-thread kb)))
+           (flet ((request-stop (&rest args)
+                    (declare (ignore args))
+                    (setf stop-requested t)))
+             (sb-sys:enable-interrupt sb-unix:sigterm #'request-stop)
+             (sb-sys:enable-interrupt sb-unix:sigint #'request-stop))
+           (unwind-protect
+                (loop until stop-requested
+                      while (and srv-thread (bt:thread-alive-p srv-thread))
+                      do (sleep 0.2))
+             (kb:close-service kb)
+             (when (and srv-thread (bt:thread-alive-p srv-thread))
+               (ignore-errors (sb-thread:join-thread srv-thread :timeout 2))))))
        (sb-ext:exit :code 0))
       (:kb-backup
        (let* ((sock (or (getf opts :socket) (kb:user-kb-socket-path)))

@@ -109,8 +109,11 @@ is already open in the same SBCL image (avoiding VivaceGraph store-id collision)
             (funcall ensure-fn (funcall name-fn m) (funcall parent-fn m) vg)))))))
 
 (defun vg-open-store (store-dir &key peer-role origin-id peer-host
-                                     replication-port replication-key)
-  "Open or create a VivaceGraph on-disk store under STORE-DIR/vg-db/."
+                                     replication-port replication-key
+                                     (recover-dirty nil))
+  "Open or create a VivaceGraph on-disk store under STORE-DIR/vg-db/.
+When RECOVER-DIRTY is true (caller holds exclusive store lock), remove a stale .dirty marker
+after STORE-NOT-CLOSED-CLEANLY-ERROR and let OPEN-GRAPH run crash recovery."
   (when (and (find-package :graph-db)
              (find-package :graph-db.spacetime))
     (ensure-vg-schema)
@@ -122,6 +125,8 @@ is already open in the same SBCL image (avoiding VivaceGraph store-id collision)
            (make-fn (find-symbol "MAKE-GRAPH" :graph-db))
            (open-fn (find-symbol "OPEN-GRAPH" :graph-db))
            (merge-fn (find-symbol "MAKE-MERGE-POLICY" :graph-db))
+           (dirty-cond-sym (find-symbol "STORE-NOT-CLOSED-CLEANLY-ERROR" :graph-db))
+           (dirty-file (format nil "~a.dirty" db-dir))
            (schema-file (format nil "~aschema.dat" db-dir))
            (peer-args
              (when peer-role
@@ -148,12 +153,26 @@ is already open in the same SBCL image (avoiding VivaceGraph store-id collision)
                 (symbol-value reg-sym) nil)
           (when (and sreg-sym (boundp sreg-sym))
             (setf (symbol-value sreg-sym) nil)))
-        (let ((vg (if (probe-file schema-file)
-                      (apply open-fn graph-name db-dir :buffer-pool-size 500 peer-args)
-                      (apply make-fn graph-name db-dir :buffer-pool-size 500 peer-args))))
-          (unless (eq graph-name :cl-ag-kb)
-            (vg-adopt-kb-schema vg))
-          vg)))))
+        (labels ((open-existing ()
+                   (apply open-fn graph-name db-dir :buffer-pool-size 500 peer-args)))
+          (let ((vg (if (probe-file schema-file)
+                        (handler-case
+                            (open-existing)
+                          (error (c)
+                            (if (and recover-dirty dirty-cond-sym (typep c dirty-cond-sym)
+                                     (probe-file dirty-file))
+                                (progn
+                                  (format *error-output*
+                                          "WARNING: KB store ~a was not closed cleanly; removing stale ~a and running recovery.~%"
+                                          db-dir dirty-file)
+                                  (finish-output *error-output*)
+                                  (delete-file dirty-file)
+                                  (open-existing))
+                                (error c))))
+                        (apply make-fn graph-name db-dir :buffer-pool-size 500 peer-args))))
+            (unless (eq graph-name :cl-ag-kb)
+              (vg-adopt-kb-schema vg))
+            vg))))))
 
 (defun vg-close-store (graph)
   "Cleanly close VivaceGraph handle GRAPH if non-NIL, clearing image-level registries once no stores remain open."
@@ -248,6 +267,7 @@ is already open in the same SBCL image (avoiding VivaceGraph store-id collision)
   (plans (make-hash-table :test #'equal))
   (vg-records (make-hash-table :test #'equal)) ; (kind . key) -> (vertex-id . payload-sexp)
   (vg-seen-tx-id 0 :type integer)
+  (lock-fd nil)
   (socket-path nil)
   (listener nil)
   (server-thread nil)
@@ -579,6 +599,28 @@ the subsequent push phase fails."
         (unless completed-p
           (ignore-errors (refresh-from-vg kb)))))))
 
+(defun take-kb-lock (store-dir)
+  "Acquire an exclusive non-blocking fcntl flock on STORE-DIR/kb.lock and return its fd."
+  (let* ((dir (string-right-trim "/" (namestring store-dir)))
+         (path (format nil "~a/kb.lock" dir))
+         (fd (posix:open path (logior posix:o-rdwr posix:o-creat) #o600)))
+    (handler-case
+        (progn
+          (posix:fcntl fd posix:f-setlk
+                       (make-instance 'posix:flock :type posix:f-wrlck :whence posix:seek-set
+                                                   :start 0 :len 0))
+          fd)
+      (posix:syscall-error ()
+        (ignore-errors (posix:close fd))
+        (cl-ag::contract-fail :conflict "KB store at ~a is already locked by a live process." dir)))))
+
+(defun release-kb-lock (kb)
+  "Release KB's exclusive store lock fd if held."
+  (let ((fd (service-lock-fd kb)))
+    (when fd
+      (setf (service-lock-fd kb) nil)
+      (ignore-errors (posix:close fd)))))
+
 (defun open-service (store-dir &key (domain "default") (max-history 10000) (use-vg t)
                                     peer-role origin-id origin-name peer-host
                                     replication-port replication-key peers)
@@ -598,38 +640,50 @@ are stored natively as VivaceGraph vertices (no state.sexp). Optional PEER-ROLE
                (not (and (stringp peer-host) (plusp (length peer-host)))))
       (cl-ag::contract-fail :invalid "open-service with :peer-role :device requires non-empty :peer-host.")))
   (let* ((dir (string-right-trim "/" (namestring store-dir)))
-         (oid (or origin-id (make-peer-origin-id (or origin-name (default-host-origin-name)))))
-         (kb (make-service :domain domain
-                           :store-dir dir
-                           :peer-role peer-role
-                           :origin-id oid
-                           :origin-tag (peer-origin-tag oid)
-                           :peer-host peer-host
-                           :replication-port replication-port
-                           :replication-key replication-key
-                           :max-history max-history)))
+         (oid (or origin-id (make-peer-origin-id (or origin-name (default-host-origin-name))))))
     (ensure-directories-exist (format nil "~a/.keep" dir))
-    (bt:with-lock-held ((service-lock kb))
-      (setf (service-vg-graph kb)
-            (vg-open-store dir
-                           :peer-role peer-role
-                           :origin-id oid
-                           :peer-host peer-host
-                           :replication-port replication-port
-                           :replication-key replication-key))
-      (load-state-unlocked kb)
-      ;; Persist initial metadata record if brand new store
-      (when (zerop (hash-table-count (service-vg-records kb)))
-        (persist-state-unlocked kb)))
-    (when (and (eq peer-role :hub) peers)
-      (dolist (p peers) (register-peer kb p)))
-    kb))
+    (let* ((lock-fd (take-kb-lock dir))
+           (kb (make-service :domain domain
+                             :store-dir dir
+                             :lock-fd lock-fd
+                             :peer-role peer-role
+                             :origin-id oid
+                             :origin-tag (peer-origin-tag oid)
+                             :peer-host peer-host
+                             :replication-port replication-port
+                             :replication-key replication-key
+                             :max-history max-history))
+           (ok nil))
+      (unwind-protect
+           (progn
+             (bt:with-lock-held ((service-lock kb))
+               (setf (service-vg-graph kb)
+                     (vg-open-store dir
+                                    :peer-role peer-role
+                                    :origin-id oid
+                                    :peer-host peer-host
+                                    :replication-port replication-port
+                                    :replication-key replication-key
+                                    :recover-dirty t))
+               (load-state-unlocked kb)
+               (when (zerop (hash-table-count (service-vg-records kb)))
+                 (persist-state-unlocked kb)))
+             (when (and (eq peer-role :hub) peers)
+               (dolist (p peers) (register-peer kb p)))
+             (setf ok t)
+             kb)
+        (unless ok
+          (ignore-errors (stop-peer-replication kb))
+          (ignore-errors (vg-close-store (service-vg-graph kb)))
+          (setf (service-vg-graph kb) nil)
+          (release-kb-lock kb))))))
 
 (defun close-service (kb)
   "Cleanly shut down KB's socket listener and peer replication (if running), persist state, and close VivaceGraph."
   (when kb
     (setf (service-running-p kb) nil)
     (when (service-listener kb)
+      (ignore-errors (sb-bsd-sockets:socket-shutdown (service-listener kb) :direction :io))
       (ignore-errors (sb-bsd-sockets:socket-close (service-listener kb)))
       (setf (service-listener kb) nil))
     (when (and (service-socket-path kb) (probe-file (service-socket-path kb)))
@@ -640,7 +694,8 @@ are stored natively as VivaceGraph vertices (no state.sexp). Optional PEER-ROLE
         (ignore-errors (persist-state-unlocked kb))
         (vg-close-store (service-vg-graph kb))
         (setf (service-vg-graph kb) nil
-              (service-closed-p kb) t))))
+              (service-closed-p kb) t))
+      (release-kb-lock kb)))
   t)
 
 (defun backup (kb backup-dir)

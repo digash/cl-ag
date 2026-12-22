@@ -377,6 +377,51 @@ dispute detection, reopen durability, and ZERO state.sexp files on disk."
                (kb:close-service kb1-re))))
       (ignore-errors (uiop:delete-directory-tree (uiop:ensure-directory-pathname root) :validate t)))))
 
+(defun test-dirty-recovery-and-exclusive-store-lock ()
+  "Verify open-service holds kb.lock across processes, refuses concurrent live holders, and
+automatically clears stale .dirty markers for VivaceGraph crash recovery."
+  (let* ((root (format nil "/tmp/cl-ag-kb-dirty-~d-~d" (sb-posix:getpid) (random 1000000 (make-random-state t))))
+         (dir (format nil "~a/kb" root))
+         (dirty (format nil "~a/vg-db/.dirty" dir))
+         (ctx (kb:make-client-context :actor "tester" :project "p1" :domain "default" :provider-disclosable t))
+         (sbcl-bin (or (sb-ext:posix-getenv "SBCL_BIN")
+                       (namestring sb-ext:*runtime-pathname*))))
+    (unwind-protect
+         (progn
+           (let ((kb (kb:open-service dir :domain "default")))
+             (unwind-protect
+                  (progn
+                    (assert (probe-file dirty))
+                    (assert (probe-file (format nil "~a/kb.lock" dir)))
+                    (assert (null (getf (kb:observe kb ctx :request "obs-1"
+                                                    :subject "urn:test:dirty"
+                                                    :predicate "earl:outcome" :object "earl:passed"
+                                                    :source "t" :revision "r1" :environment "e1")
+                                        :error)))
+                    (multiple-value-bind (out err code)
+                        (uiop:run-program
+                         (list sbcl-bin "--noinform" "--no-sysinit" "--no-userinit" "--non-interactive"
+                               "--eval" "(require :asdf)"
+                               "--eval" "(push (uiop:getcwd) asdf:*central-registry*)"
+                               "--eval" "(asdf:load-system :cl-ag)"
+                               "--eval" (format nil "(handler-case (progn (cl-ag-kb:open-service ~s :domain \"default\") (sb-ext:exit :code 2)) (cl-ag:contract-error (c) (assert (eq :conflict (cl-ag::contract-error-code c))) (format t \"LOCKED-OK~~%%\") (sb-ext:exit :code 0)))" dir))
+                         :output :string :error-output :string :ignore-error-status t)
+                      (unless (and (zerop code) (search "LOCKED-OK" out))
+                        (error "Expected :conflict lock refusal (code=~d):~%OUT:~a~%ERR:~a" code out err))))
+               (kb:close-service kb)))
+           (assert (null (probe-file dirty)))
+           (with-open-file (out dirty :direction :output :if-exists :supersede)
+             (write-string "stale-crash-marker" out))
+           (assert (probe-file dirty))
+           (let ((recovered (kb:open-service dir :domain "default")))
+             (unwind-protect
+                  (let ((st (getf (kb:status recovered ctx :request "st-rec") :data)))
+                    (assert (= 1 (getf st :claims-count)))
+                    (assert (probe-file dirty)))
+               (kb:close-service recovered)))
+           (assert (null (probe-file dirty))))
+      (ignore-errors (uiop:delete-directory-tree (uiop:ensure-directory-pathname root) :validate t)))))
+
 (defun run-kb-tests ()
   (test-sexp-wire-safety-and-cross-lisp-interop)
   (test-two-projects-visibility-and-provider-disclosure)
@@ -384,6 +429,7 @@ dispute detection, reopen durability, and ZERO state.sexp files on disk."
   (test-sexp-socket-claims-reports-and-offline-queue)
   (test-vg-peer-replication-and-zero-state-sexp)
   (test-retract-prunes-disputes-and-hub-validation-and-concurrent-restore)
+  (test-dirty-recovery-and-exclusive-store-lock)
   (format t "PASS: all Ticket E S-expression KB service & VivaceGraph peer-replication checks.~%")
   t)
 
