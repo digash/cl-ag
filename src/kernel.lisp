@@ -353,9 +353,21 @@ When CWD is non-empty, keep only sessions matching the normalized directory."
                   (when (plusp (length home)) (format nil "~a/.claude/skills/" home))))))
 
 (defun load-available-skills (&optional cwd)
-  "Discover installed skills as (:name :description :path :body) plists, deduplicated by name."
+  "Discover installed skills as (:name :description :path :body) plists, deduplicated by name.
+KB skills (project scope, then global) take precedence over filesystem */SKILL.md files."
   (let ((seen (make-hash-table :test #'equal))
-        (skills nil))
+        (skills nil)
+        (effective-cwd (or cwd (fs:cwd))))
+    (when (and *controller-kb* (fboundp 'kb-load-skills) (fboundp 'session-kb-provider-context))
+      (let* ((proj-scope (and effective-cwd (fboundp 'cwd-project-scope)
+                              (funcall 'cwd-project-scope effective-cwd)))
+             (kb-ctx (ignore-errors (funcall 'session-kb-provider-context *controller-kb* effective-cwd))))
+        (when kb-ctx
+          (dolist (skill (funcall 'kb-load-skills *controller-kb* kb-ctx (list proj-scope "global")))
+            (let ((name (getf skill :name)))
+              (when (and name (not (gethash name seen)))
+                (setf (gethash name seen) t)
+                (push skill skills)))))))
     (dolist (root (skill-search-roots cwd))
       (dolist (path (ignore-errors (directory (merge-pathnames "*/SKILL.md" (pathname root)))))
         (let ((skill (parse-skill-file path)))
@@ -824,19 +836,24 @@ Never returns an OLDER slice containing only an existing compacted summary."
   "Maximum context tokens before auto-compacting standard large-window models.")
 
 (defvar *compaction-model* nil
-  "Optional explicit model ID for session compaction summaries. When NIL, high-cost models automatically
-fall back to a fast, low-cost summarizer model from models.json.")
+  "Optional explicit model ID for session compaction summaries. When NIL, sessions automatically
+fall back to the first available strictly cheaper model in *COMPACTION-FALLBACK-MODELS*.")
 
 (defparameter *compaction-fallback-models*
-  '("gemini-3.8-flash" "gemini-3.7-flash" "gpt-5.4-mini" "gemini-4-hydrogen" "claude-sonnet-5-5")
-  "Ordered preference list of cheap, high-window models for summarizing expensive sessions.")
+  '("gemini-4-hydrogen" "claude-sonnet-5-5" "gpt-6.2-sol")
+  "Ordered preference list of current-generation, lower-cost, high-window models for session compaction.")
 
-(defun model-high-cost-p (model-id)
-  "Return T when MODEL-ID's input rate in models.json is >= *AUTOCOMPACT-HIGH-COST-INPUT-RATE*."
+(defun model-input-cost (model-id)
+  "Return MODEL-ID's per-million input USD rate from models.json, or NIL when unknown."
   (let* ((spec (find-model-spec model-id))
          (cost (and spec (getf spec :cost)))
          (in-rate (and cost (getf cost :input))))
-    (and (realp in-rate) (>= in-rate *autocompact-high-cost-input-rate*))))
+    (and (realp in-rate) in-rate)))
+
+(defun model-high-cost-p (model-id)
+  "Return T when MODEL-ID's input rate in models.json is >= *AUTOCOMPACT-HIGH-COST-INPUT-RATE*."
+  (let ((in-rate (model-input-cost model-id)))
+    (and in-rate (>= in-rate *autocompact-high-cost-input-rate*))))
 
 (defun autocompact-threshold-for-model (model-id)
   "Return the token threshold at which auto-compaction triggers for MODEL-ID.
@@ -850,16 +867,21 @@ at *AUTOCOMPACT-DEFAULT-MAX-TOKENS*, never exceeding 85% of the model's context 
 
 (defun select-compaction-backend (session &optional fallback-llm)
   "Choose the LLM backend for compacting SESSION.
-Uses *COMPACTION-MODEL* if set; otherwise, when SESSION uses a high-cost model and FALLBACK-LLM is
-not a MOCK-LLM, picks the first available low-cost summarizer in *COMPACTION-FALLBACK-MODELS*."
+Uses *COMPACTION-MODEL* if set; otherwise, when FALLBACK-LLM is not a MOCK-LLM, picks the first
+available model in *COMPACTION-FALLBACK-MODELS* whose input rate is strictly lower than SESSION's."
   (let* ((model-id (session-model session))
+         (session-rate (model-input-cost model-id))
          (override (and (stringp *compaction-model*)
                         (plusp (length *compaction-model*))
                         *compaction-model*))
-         (chosen-id (or override
-                        (when (and (not (typep fallback-llm 'mock-llm))
-                                   (model-high-cost-p model-id))
-                          (find-if #'find-model-spec *compaction-fallback-models*)))))
+         (chosen-id
+           (or override
+               (when (and (not (typep fallback-llm 'mock-llm))
+                          session-rate)
+                 (find-if (lambda (candidate)
+                            (let ((cand-rate (model-input-cost candidate)))
+                              (and cand-rate (< cand-rate session-rate))))
+                          *compaction-fallback-models*)))))
     (cond
       (chosen-id (make-model-backend chosen-id :reasoning-effort "low"))
       (fallback-llm fallback-llm)

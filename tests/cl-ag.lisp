@@ -2766,6 +2766,7 @@ and tightened inline tool output caps."
               "{\"providers\":{\"gpa\":{\"baseUrl\":\"https://example.invalid/v1\",\"models\":[
                 {\"id\":\"claude-fable-5-2\",\"name\":\"Fable\",\"contextWindow\":1000000,\"cost\":{\"input\":7.4,\"output\":37.0,\"cacheRead\":0.185}},
                 {\"id\":\"gemini-4-neon\",\"name\":\"Neon\",\"contextWindow\":983040,\"cost\":{\"input\":3.0,\"output\":15.0,\"cacheRead\":0.15}},
+                {\"id\":\"gemini-4-hydrogen\",\"name\":\"Hydrogen\",\"contextWindow\":983040,\"cost\":{\"input\":1.5,\"output\":7.5,\"cacheRead\":0.075}},
                 {\"id\":\"small-200k\",\"name\":\"Small\",\"contextWindow\":200000,\"cost\":{\"input\":4.6,\"output\":23.0,\"cacheRead\":0.46}},
                 {\"id\":\"gemini-3.8-flash\",\"name\":\"Flash\",\"contextWindow\":1048576,\"cost\":{\"input\":0.75,\"output\":3.75,\"cacheRead\":0.075}}
               ]}}}"
@@ -2778,11 +2779,16 @@ and tightened inline tool output caps."
            (assert (= 170000 (cl-ag::autocompact-threshold-for-model "small-200k")))
            (let* ((cwd-str (namestring root))
                   (exp-sess (cl-ag:make-session :cwd cwd-str :model "claude-fable-5-2"))
-                  (cheap-sess (cl-ag:make-session :cwd cwd-str :model "gemini-4-neon"))
+                  (neon-sess (cl-ag:make-session :cwd cwd-str :model "gemini-4-neon"))
+                  (hydro-sess (cl-ag:make-session :cwd cwd-str :model "gemini-4-hydrogen"))
                   (b1 (cl-ag::select-compaction-backend exp-sess))
-                  (b2 (cl-ag::select-compaction-backend cheap-sess)))
-             (assert (string= "gemini-3.8-flash" (cl-ag::llm-model b1)))
-             (assert (string= "gemini-4-neon" (cl-ag::llm-model b2)))))
+                  (b2 (cl-ag::select-compaction-backend neon-sess))
+                  (b3 (cl-ag::select-compaction-backend hydro-sess)))
+             (assert (string= "gemini-4-hydrogen" (cl-ag::llm-model b1)))
+             (assert (string= "gemini-4-hydrogen" (cl-ag::llm-model b2)))
+             (assert (string= "gemini-4-hydrogen" (cl-ag::llm-model b3)))
+             (assert (= 300 (cl-ag::llm-read-timeout b1)))
+             (assert (= 300 (cl-ag::llm-read-timeout (make-instance 'cl-ag::anthropic-messages-llm))))))
       (setf cl-ag::*gateway-name* old-gw
             cl-ag::*model-specs-cache* nil)
       (if old-env

@@ -33,14 +33,14 @@
    (base-url :initarg :base-url :initform nil :reader llm-base-url)
    (reasoning-effort :initarg :reasoning-effort :initform nil :accessor llm-reasoning-effort)
    (prompt-cache-key :initarg :prompt-cache-key :initform nil :accessor llm-prompt-cache-key)
-   (read-timeout :initarg :read-timeout :initform 180 :reader llm-read-timeout))
+   (read-timeout :initarg :read-timeout :initform 300 :reader llm-read-timeout))
   (:documentation "OpenAI Responses API streaming backend for direct and gateway requests."))
 
 (defclass anthropic-messages-llm (base-llm)
   ((base-url :initarg :base-url :initform nil :reader llm-base-url)
    (key-variable :initarg :key-variable :initform "ANTHROPIC_API_KEY" :reader llm-key-variable)
    (reasoning-effort :initarg :reasoning-effort :initform nil :accessor llm-reasoning-effort)
-   (read-timeout :initarg :read-timeout :initform 180 :reader llm-read-timeout))
+   (read-timeout :initarg :read-timeout :initform 300 :reader llm-read-timeout))
   (:documentation "Anthropic Messages API streaming backend (direct Anthropic or GPA /v1/messages) with ephemeral prompt caching."))
 
 (defun provider-key-variable (provider)
