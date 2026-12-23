@@ -316,7 +316,65 @@ dispute detection, reopen durability, and ZERO state.sexp files on disk."
              (assert (= 1 (length (getf lk :claims))))
              (assert (= 2 (hash-table-count (kb::service-attempts hub))))
              (assert (= 1 (hash-table-count (kb::service-proposals hub))))
-             (assert (null (probe-file (format nil "~a/state.sexp" hub-dir))))))
+             (assert (null (probe-file (format nil "~a/state.sexp" hub-dir)))))
+           ;; Hub write after sync must NOT delete the device's :meta record, AND a soft-deleted
+           ;; tombstone on the hub must resurrect cleanly when the device pushes a subsequent update.
+           (let* ((dev-origin-tag (kb::peer-origin-tag (kb::make-peer-origin-id "pf-dev")))
+                  (dev-meta-ck (cons :meta (format nil "meta-~a" dev-origin-tag))))
+             (assert (gethash dev-meta-ck (kb::service-vg-records hub)))
+             (assert (null (getf (kb:observe hub ctx-hub :request "h-obs-post"
+                                             :subject "hub-after-sync"
+                                             :predicate "rdfs:comment" :object "preserve-peer-meta"
+                                             :source "hub" :revision "rev-2" :environment "linux")
+                                 :error)))
+             (let* ((vid (car (gethash dev-meta-ck (kb::service-vg-records hub))))
+                    (v (and vid (funcall (find-symbol "LOOKUP-VERTEX" :graph-db)
+                                         vid :graph (kb::service-vg-graph hub)))))
+               (assert (and v (not (funcall (find-symbol "DELETED-P" :graph-db) v))))
+               ;; Explicitly soft-delete dev's meta vertex on the hub to exercise VivaceGraph
+               ;; tombstone resurrection during peer push re-homing.
+               (kb::vg-call-with-tx (kb::service-vg-graph hub)
+                                    (lambda ()
+                                      (funcall (find-symbol "DELETE-VERTEX" :graph-db)
+                                               v :graph (kb::service-vg-graph hub))))))
+           (let* ((dev-script-2
+                    (format nil
+                            "(progn
+  (let ((dev (cl-ag-kb:open-service ~s :domain \"default\"
+                                    :peer-role :device :origin-name \"pf-dev\"
+                                    :peer-host \"127.0.0.1\" :replication-port ~d
+                                    :replication-key \"kb-repl-secret\"))
+        (ctx (cl-ag-kb:make-client-context :actor \"pf-agent\" :project \"p1\" :domain \"default\" :provider-disclosable t)))
+    (unwind-protect
+         (progn
+           (assert (null (getf (cl-ag-kb:observe dev ctx :request \"d-obs3\"
+                                                 :subject \"pf-after-tombstone\"
+                                                 :predicate \"rdfs:comment\" :object \"resurrected-ok\"
+                                                 :source \"pf\" :revision \"rev-2\" :environment \"x86_64\"
+                                                 :at \"2026-12-20T00:03:00Z\") :error)))
+           (let ((sync-res (cl-ag-kb:sync-with-hub dev)))
+             (assert (getf sync-res :synced))))
+      (cl-ag-kb:close-service dev)))
+  (format t \"DEVICE-SYNC-2-OK~~%%\")
+  (sb-ext:exit :code 0))"
+                            dev-dir port))
+                  (sbcl-bin (or (sb-ext:posix-getenv "SBCL_BIN")
+                                (namestring sb-ext:*runtime-pathname*))))
+             (multiple-value-bind (out err code)
+                 (uiop:run-program (list sbcl-bin "--noinform" "--no-sysinit" "--no-userinit"
+                                         "--non-interactive"
+                                         "--eval" "(require :asdf)"
+                                         "--eval" "(push (uiop:getcwd) asdf:*central-registry*)"
+                                         "--eval" "(asdf:load-system :cl-ag)"
+                                         "--eval" dev-script-2)
+                                   :output :string :error-output :string :ignore-error-status t)
+               (unless (and (zerop code) (search "DEVICE-SYNC-2-OK" out))
+                 (error "Second device peer sync (tombstone resurrection) failed (code=~d):~%OUT:~a~%ERR:~a" code out err))))
+           (kb:refresh-from-vg hub)
+           (let ((lk2 (getf (kb:lookup hub ctx-hub :request "lk-hub-after-2"
+                                       :subject (getf (cl-ag:make-entity-ref "pf-after-tombstone" :project "p1") :iri))
+                            :data)))
+             (assert (= 1 (length (getf lk2 :claims))))))
       (kb:close-service hub)
       (ignore-errors (uiop:delete-directory-tree (uiop:ensure-directory-pathname hub-dir) :validate t))
       (ignore-errors (uiop:delete-directory-tree (uiop:ensure-directory-pathname dev-dir) :validate t)))))

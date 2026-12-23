@@ -1,0 +1,16 @@
+#+title: cl-ag TODO
+
+* Upstream bug reports
+
+** TODO Report VivaceGraph 5.1.0 peer-streaming tombstone crash to =kraison/vivace-graph-v3=
+- Component: =peer-streaming.lisp= (=rehome-one-write=, =rehome-authored-op=, =peer-merge-write=)
+- Local workaround patch: =modules/cl-ag/packages/patches/vivace-graph-peer-tombstone.patch=
+- Symptom: When a hub soft-deletes a vertex (leaving a tombstone with =deleted-p = T= whose heap slot is subsequently reclaimed/zeroed as =#(0 0)=) and a peer device later pushes a =tx-update= for that same UUID, =peer-local-node= returns the tombstone.
+- Root cause:
+  - =rehome-one-write= guards =(and local (not (deleted-p local)))= in its =tx-delete= branch, but its create/update branches only check =(null local)=.
+  - Falling into the update branch calls =(copy local)= -> =maybe-init-node-data= -> =(deserialize #(0 0))= -> =GRAPH-DB::DESERIALIZATION-ERROR= (=no applicable method for GRAPH-DB::DESERIALIZE-HELP (0 #())=).
+  - Because =deserialization-error= is not a =constraint-violation=, =%rehome-or-reject= aborts the hub session and never advances =push-ack=, permanently wedging all subsequent device pushes.
+  - =peer-merge-write= on the device pull-apply side has the same missing =(deleted-p local)= guard.
+- Fix carried locally:
+  - Treat =(or (null local) (deleted-p local))= in =rehome-one-write= as a create/resurrection, and bind =*add-to-indexes-unless-present-p* t= in =rehome-authored-op= so resurrecting over an indexed tombstone does not duplicate type/ve/vev index entries.
+  - In =peer-merge-write=, convert an incoming =tx-update= targeting a local tombstone into a =tx-create= resurrection.

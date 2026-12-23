@@ -101,7 +101,8 @@ extents are first-class.")
              (url "https://github.com/kraison/vivace-graph-v3")
              (commit (string-append "v" version))))
        (file-name (git-file-name "cl-vivace-graph" version))
-       (sha256 (base32 "0dhdnjl1ksdhn097kimp8jjhxhnglqrvr2yggm22hiys2n3ckmgi"))))
+       (sha256 (base32 "0dhdnjl1ksdhn097kimp8jjhxhnglqrvr2yggm22hiys2n3ckmgi"))
+       (patches (list (local-file "patches/vivace-graph-peer-tombstone.patch")))))
     (build-system asdf-build-system/sbcl)
     (arguments
      (list
