@@ -457,6 +457,32 @@ Returns NIL when KB is unavailable or contains no matching entries."
               (format nil "~a~%[KB instructions truncated]" (subseq text 0 max-chars))
               text))))))
 
+(defun kb-load-skills (kb ctx scopes)
+  "Load kind=\"skill\" knowledge entries from KB across SCOPES as (:name :description :path :body) plists.
+Earlier scopes in SCOPES take precedence when skill names collide."
+  (when kb
+    (let ((seen (make-hash-table :test #'equal))
+          (skills nil))
+      (dolist (sc (remove-duplicates (remove nil scopes) :test #'string= :from-end t))
+        (let ((entries (ignore-errors
+                         (kb-knowledge-entries kb ctx :scope sc :kind "skill"
+                                                      :include-body t :limit 200))))
+          (dolist (e entries)
+            (let* ((raw-name (or (getf e :slug) (getf e :title)))
+                   (name (and (stringp raw-name)
+                              (string-trim '(#\Space #\Tab #\Return #\Newline) raw-name))))
+              (when (and name (plusp (length name)) (null (gethash name seen)))
+                (setf (gethash name seen) t)
+                (let ((desc (getf e :description)))
+                  (push (list :name name
+                              :description (if (and (stringp desc) (plusp (length desc)))
+                                               desc
+                                               (format nil "Run skill ~a" name))
+                              :path (or (getf e :subject) (format nil "kb:~a:~a" sc name))
+                              :body (or (getf e :body) ""))
+                        skills)))))))
+      (nreverse skills))))
+
 (defun kb-render-index-entries (kb ctx scopes)
   "Collect compact (ID . LINE) pairs for priority=\"index\" knowledge entries across SCOPES."
   (let ((pairs nil)

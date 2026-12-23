@@ -98,6 +98,18 @@ Run with: guix shell -D -f guix.scm -- sbcl --no-userinit --non-interactive --lo
            (cl-ag:kb-knowledge-put kb ctx
                                    :scope "other-proj" :slug "secret-proj" :kind "instruction" :priority "always"
                                    :title "Other project" :body "MUST NOT appear in demo-proj." :order 10)
+           (cl-ag:kb-knowledge-put kb ctx
+                                   :scope "global" :slug "shared-skill" :kind "skill" :priority "index"
+                                   :title "shared-skill" :description "Global skill description"
+                                   :body "Global skill body." :order 20)
+           (cl-ag:kb-knowledge-put kb ctx
+                                   :scope "demo-proj" :slug "shared-skill" :kind "skill" :priority "index"
+                                   :title "shared-skill" :description "Project skill override"
+                                   :body "Project skill body." :order 20)
+           (cl-ag:kb-knowledge-put kb ctx
+                                   :scope "other-proj" :slug "other-skill" :kind "skill" :priority "index"
+                                   :title "other-skill" :description "Must not leak"
+                                   :body "Other project skill." :order 20)
            (let ((cl-ag:*controller-kb* sock)
                  (cl-ag::*autoinject-kb-context-p* t))
              (let ((prompt (cl-ag::build-system-prompt "/tmp/demo-proj")))
@@ -108,7 +120,22 @@ Run with: guix shell -D -f guix.scm -- sbcl --no-userinit --non-interactive --lo
                (assert (search "Knowledge index:" prompt))
                (assert (search "Always use pinned Guix toolchain" prompt))
                (assert (null (search "Long deployment details only fetched on demand." prompt)))
-               (assert (null (search "MUST NOT appear in demo-proj." prompt))))
+               (assert (null (search "MUST NOT appear in demo-proj." prompt)))
+               (assert (search "shared-skill (urn:cl-ag:knowledge:demo-proj:shared-skill)" prompt))
+               (assert (search "Project skill override" prompt))
+               (assert (null (search "other-skill" prompt))))
+             (let ((skills (cl-ag:load-available-skills "/tmp/demo-proj")))
+               (let ((sk (find "shared-skill" skills :key (lambda (s) (getf s :name)) :test #'string=)))
+                 (assert sk)
+                 (assert (string= "urn:cl-ag:knowledge:demo-proj:shared-skill" (getf sk :path)))
+                 (assert (string= "Project skill body." (getf sk :body))))
+               (assert (null (find "other-skill" skills :key (lambda (s) (getf s :name)) :test #'string=))))
+             (multiple-value-bind (expanded expanded-p)
+                 (cl-ag::expand-skill-prompt "/skill:shared-skill do it" "/tmp/demo-proj")
+               (assert expanded-p)
+               (assert (search "urn:cl-ag:knowledge:demo-proj:shared-skill" expanded))
+               (assert (search "Project skill body." expanded))
+               (assert (search "do it" expanded)))
              (let ((approver-text (cl-ag::read-user-instructions)))
                (assert (search "Never exfiltrate firm data." approver-text))
                (assert (search "Render inline math with LaTeX." approver-text))

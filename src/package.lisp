@@ -351,6 +351,7 @@ and short package-local nicknames for all preloaded Guix Common Lisp libraries."
            #:kb-knowledge-search
            #:kb-knowledge-all-scopes
            #:kb-render-always-instructions
+           #:kb-load-skills
            #:kb-render-index-entries
            #:export-knowledge-markdown
            #:import-memory-file-into-kb
