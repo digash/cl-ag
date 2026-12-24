@@ -7,6 +7,7 @@
   :license "BSD-3-Clause"
   :serial t
   :depends-on (#:dexador
+               #:flexi-streams
                #:sb-posix
                #:sb-bsd-sockets
                #:uiop

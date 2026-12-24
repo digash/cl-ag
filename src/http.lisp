@@ -143,8 +143,10 @@ return (VALUES BODY STATUS HEADERS); an HTTP error status is returned, not signa
                          :connect-timeout 15 :read-timeout 60 :ca-path (ca-bundle-path)))))
 
 (defun read-sse-events (stream on-event &key cancel-check)
-  "Read Server-Sent Events from character STREAM, invoking ON-EVENT with (EVENT-TYPE DATA).
+  "Read Server-Sent Events from character or UTF-8 binary STREAM, invoking ON-EVENT with (EVENT-TYPE DATA).
 Stops cleanly at EOF, on data \"[DONE]\", or when CANCEL-CHECK returns true."
+  (when (subtypep (stream-element-type stream) '(unsigned-byte 8))
+    (setf stream (flexi-streams:make-flexi-stream stream :external-format :utf-8)))
   (let ((event-type nil)
         (data-lines nil))
     (flet ((flush ()

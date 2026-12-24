@@ -44,8 +44,8 @@ servers' token variables, removed."
           do (write-char ch buf))
     (get-output-stream-string buf)))
 
-(defun run-process-supervised (argv &key cwd (timeout 120))
-  "Execute ARGV directly without a shell in CWD with scrubbed env, TIMEOUT and cancellation.
+(defun run-process-supervised (argv &key cwd input (timeout 120))
+  "Execute ARGV directly with optional INPUT stream in CWD with scrubbed env, TIMEOUT and cancellation.
 Returns (VALUES OUTPUT EXIT-CODE TIMED-OUT-P CANCELLED-P)."
   (let ((env (scrubbed-child-environment))
         (dir (or cwd (fs:cwd))))
@@ -57,7 +57,7 @@ Returns (VALUES OUTPUT EXIT-CODE TIMED-OUT-P CANCELLED-P)."
                                          :directory (uiop:ensure-directory-pathname dir)
                                          :environment env
                                          :external-format '(:utf-8 :replacement #\?)
-                                         :input nil
+                                         :input input
                                          :output :stream
                                          :error :output
                                          :wait nil))

@@ -82,6 +82,7 @@
                   sbcl-clss
                   sbcl-data-table
                   sbcl-dexador
+                  sbcl-flexi-streams
                   sbcl-diff
                   sbcl-dissect
                   sbcl-file-attributes
