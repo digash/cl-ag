@@ -93,7 +93,7 @@ extents are first-class.")
 (define-public sbcl-vivace-graph
   (package
     (name "sbcl-vivace-graph")
-    (version "5.1.0")
+    (version "5.3.1")
     (source
      (origin
        (method git-fetch)
@@ -101,7 +101,7 @@ extents are first-class.")
              (url "https://github.com/kraison/vivace-graph-v3")
              (commit (string-append "v" version))))
        (file-name (git-file-name "cl-vivace-graph" version))
-       (sha256 (base32 "0dhdnjl1ksdhn097kimp8jjhxhnglqrvr2yggm22hiys2n3ckmgi"))
+       (sha256 (base32 "1147zbsijxvy6485aixrwwdv66yb1gz46w0yw2ln3x5n04cq01yw"))
        (patches (list (local-file "patches/vivace-graph-peer-tombstone.patch")))))
     (build-system asdf-build-system/sbcl)
     (arguments

@@ -1,32 +1,29 @@
 --- a/peer-streaming.lisp
 +++ b/peer-streaming.lisp
-@@ -1106,23 +1106,39 @@
-   (let* ((policy (merge-policy graph))
-          (new (node write))
+@@ -1146,22 +1146,40 @@ (the incoming write, or -- for an update of a held node -- one to the merged
           (nid (id new))
--         (local (and policy (typep write 'tx-update) (not (typep write 'tx-delete))
--                     (vertex-p new) (peer-local-node nid graph))))
+          (local (and (typep write 'tx-update) (not (typep write 'tx-delete))
+                      (peer-local-node nid graph))))
 -    (if (null local)
 -        (values write
 -                (loop for (slot . nil) in (data new) collect (list nid slot lamport origin))
 -                nil)
--        (multiple-value-bind (merged-data stamps conflicts)
--            (merge-authored-fields policy (type-of new) nid
--                                   (data local) (data new) (data (old-node write))
+-        (multiple-value-bind (merged stamps conflicts)
+-            (merge-authored-fields (merge-policy-for new graph)
+-                                   (type-of new) nid
+-                                   (node-fields local) (node-fields new)
+-                                   (node-fields (old-node write))
 -                                   lamport origin (node-field-stamps graph nid))
--          (let ((merged (copy new)))
--            (setf (data merged) merged-data
--                  (bytes merged) (serialize merged-data))
--            (values (make-instance 'tx-update :node merged :old-node local)
--                    (loop for (slot . stamp) in stamps
--                          collect (list nid slot (car stamp) (cdr stamp)))
--                    conflicts))))))
-+         (raw-local (and (typep write 'tx-update) (not (typep write 'tx-delete))
-+                         (peer-local-node nid graph)))
-+         (local (and policy (vertex-p new) raw-local (not (deleted-p raw-local))
-+                     raw-local)))
+-          (values (make-instance 'tx-update
+-                                 :node (set-node-fields new merged)
+-                                 :old-node local)
+-                  (loop for (slot . stamp) in stamps
+-                        collect (list nid slot (car stamp) (cdr stamp)))
+-                  conflicts)))))
 +    (cond
-+      ((and raw-local (deleted-p raw-local))
++      ((and local (deleted-p local))
++       ;; An update of a soft-deleted tombstone resurrects the node: a create
++       ;; with the incoming state, stamping every field.
 +       (let ((resurrected (let ((*initializing-node* t))
 +                            (make-instance (type-of new)
 +                                           :id nid :type-id (type-id new)
@@ -34,7 +31,9 @@
 +         (setf (data resurrected) (copy-tree (data new))
 +               (bytes resurrected) (serialize (data new)))
 +         (when (typep new 'edge)
-+           (setf (from resurrected) (from new) (to resurrected) (to new)))
++           (setf (from resurrected) (from new)
++                 (to resurrected) (to new)
++                 (weight resurrected) (weight new)))
 +         (values (make-instance 'tx-create :node resurrected)
 +                 (loop for (slot . nil) in (data new) collect (list nid slot lamport origin))
 +                 nil)))
@@ -43,37 +42,38 @@
 +               (loop for (slot . nil) in (data new) collect (list nid slot lamport origin))
 +               nil))
 +      (t
-+       (multiple-value-bind (merged-data stamps conflicts)
-+           (merge-authored-fields policy (type-of new) nid
-+                                  (data local) (data new) (data (old-node write))
++       (multiple-value-bind (merged stamps conflicts)
++           (merge-authored-fields (merge-policy-for new graph)
++                                  (type-of new) nid
++                                  (node-fields local) (node-fields new)
++                                  (node-fields (old-node write))
 +                                  lamport origin (node-field-stamps graph nid))
-+         (let ((merged (copy new)))
-+           (setf (data merged) merged-data
-+                 (bytes merged) (serialize merged-data))
-+           (values (make-instance 'tx-update :node merged :old-node local)
-+                   (loop for (slot . stamp) in stamps
-+                         collect (list nid slot (car stamp) (cdr stamp)))
-+                   conflicts)))))))
++         (values (make-instance 'tx-update
++                                :node (set-node-fields new merged)
++                                :old-node local)
++                 (loop for (slot . stamp) in stamps
++                       collect (list nid slot (car stamp) (cdr stamp)))
++                 conflicts))))))
  
- (defun apply-peer-create-writes (graph tx-id writes &optional origin)
-   "Apply state-sync create WRITES on the device with no cursor advance (state-sync
-@@ -1259,8 +1275,9 @@
+ (defun shipped-node-write (write graph)
+   "WRITE, the create of a node a hub ships, or the update it is of a live copy
+@@ -1403,8 +1421,9 @@ (defun rehome-one-write (graph policy write lamport origin)
+            (t
              (when live (delete-node local graph))
-             (remove-node-field-stamps graph nid)
-             (values nil nil)))))
+             (values (list (list nid)) nil)))))
 -      ((null local)
 -       ;; New to the hub -- recreate with the incoming state, stamp every field.  For
 +      ((or (null local) (deleted-p local))
 +       ;; New to the hub (or resurrecting a soft-deleted tombstone whose heap slot may
 +       ;; already be reclaimed) -- recreate with the incoming state, stamp every field.  For
-        ;; an edge, carry FROM/TO (separate slots, not in DATA) so it indexes correctly.
+        ;; an edge, carry FROM/TO/WEIGHT (separate slots, not in DATA).
         ;; B3-2b: a 2nd concurrent :safety-surface-edge edge on the same source
         ;; SURFACES a multiplicity conflict (both edges kept -- edges union).  Check
-@@ -1322,6 +1339,7 @@
-             (stamp-updates '())
-             (conflicts '()))
+@@ -1463,6 +1482,7 @@ (defun rehome-authored-op (graph op)
+             (op-id (peer-op-op-id op))
+             (lost '()))
          (let ((*peer-rehome-op* (list op-id origin lamport))
 +              (*add-to-indexes-unless-present-p* t)
                (*graph* graph))
            (with-transaction ((transaction-manager graph))
-             ;; Reset per OCC attempt -- only the committed attempt's values survive.
+             (let ((stamps '())
